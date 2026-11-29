@@ -1296,6 +1296,35 @@ fn write_gzip_nbt(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+/// Reads a gzipped NBT file, lets `edit` change its root compound and writes it back.
+pub(crate) fn edit_gzip_nbt(
+    path: &Path,
+    edit: impl FnOnce(&mut std::collections::HashMap<String, Value>),
+) -> Result<(), String> {
+    let mut root = read_gzip_nbt(path)?;
+    let Value::Compound(ref mut top) = root else {
+        return Err(format!("{} root is not a compound", path.display()));
+    };
+    edit(top);
+    write_gzip_nbt(path, &root)
+}
+
+/// [`edit_gzip_nbt`] on the `Data` compound of a world's `level.dat`.
+pub(crate) fn edit_level_dat(
+    world: &Path,
+    edit: impl FnOnce(&mut std::collections::HashMap<String, Value>),
+) -> Result<(), String> {
+    let mut missing = false;
+    edit_gzip_nbt(&world.join("level.dat"), |top| match top.get_mut("Data") {
+        Some(Value::Compound(data)) => edit(data),
+        _ => missing = true,
+    })?;
+    if missing {
+        return Err("level.dat missing Data compound".to_string());
+    }
+    Ok(())
+}
+
 /// Centres the world border on `rect`, with its longer side as the border's
 /// size, so players stay inside the generated area. Damage and warnings keep
 /// the world's values.

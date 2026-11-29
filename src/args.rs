@@ -137,6 +137,12 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub create_rails: bool,
 
+    /// Java Edition version to write the world for: latest, or 1.20.1 for modpacks such as
+    /// Create 6. 1.20.1 replaces newer blocks with the nearest older ones and leaves out the
+    /// extras that need a newer game (data pack, resource pack, moving vehicles)
+    #[arg(long, value_enum, default_value_t = JavaVersion::Latest)]
+    pub java_version: JavaVersion,
+
     /// Deprecated: terrain is on by default, use --mode geo-only for flat ground.
     /// Accepted as a no-op so existing scripts keep working.
     #[arg(long = "terrain", hide = true)]
@@ -1232,6 +1238,15 @@ impl FacadeDetail {
     }
 }
 
+/// The Java Edition release a world is written for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
+pub enum JavaVersion {
+    #[default]
+    Latest,
+    #[value(name = "1.20.1")]
+    V1_20_1,
+}
+
 /// How much image signage to place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum SignageLevel {
@@ -1616,12 +1631,33 @@ pub const DEFAULT_GROUND_LEVEL: i32 = -62;
 /// blocks above bedrock, which leaves sinkholes and cracks nothing to open into.
 pub const DISASTER_GROUND_LEVEL: i32 = -40;
 
+/// 1.20.1 reads neither this data pack's functions nor resource pack item models (1.21.4+),
+/// so everything built on them is off, and the extended height, which is a data pack too.
+fn apply_java_version(args: &mut Args) {
+    if args.java_version != JavaVersion::V1_20_1 || args.bedrock || args.luanti || args.hytale {
+        return;
+    }
+    args.building_facades = false;
+    args.mapillary_facades = Some(false);
+    args.body_gravity = false;
+    args.traffic_lights = false;
+    args.discoveries = false;
+    args.pause_menu = false;
+    args.zombie_outbreak = false;
+    args.disasters = false;
+    args.moving_vehicles = false;
+    args.pedestrians = false;
+    args.disable_height_limit = false;
+    args.vanilla_height = true;
+}
+
 /// What some features need from the rest of the world: caves carve into the filled ground,
 /// and disasters dig holes in it, with rock under even the lowest ground. The Zombie
 /// Outbreak sends its own waves, and Disasters play on Normal, which would let monsters in
 /// beside Animals, and need mob griefing for their meteors to crater, so both keep natural
 /// spawning off.
 pub fn apply_feature_needs(args: &mut Args) {
+    apply_java_version(args);
     // Overture only adds buildings and Mapillary only dresses them, so --no-buildings has
     // nothing to fetch.
     args.overture &= args.buildings;

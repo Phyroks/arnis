@@ -753,7 +753,11 @@ fn write_region_to_disk(
                         is_light_on: 0,
                         other,
                     };
-                    let chunk_nbt = create_chunk_nbt_with_lighting(&chunk, lighting, &biome_value);
+                    let mut chunk_nbt =
+                        create_chunk_nbt_with_lighting(&chunk, lighting, &biome_value);
+                    if super::java_1_20_1::enabled() {
+                        super::java_1_20_1::downgrade_chunk(&mut chunk_nbt);
+                    }
                     ser_buffer.clear();
                     fastnbt::to_writer(&mut ser_buffer, &chunk_nbt)?;
                     if let RegionSink::Blinear(w) = &mut region {

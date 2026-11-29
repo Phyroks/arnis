@@ -1004,6 +1004,9 @@ pub fn generate_world_with_options(
     let output_path = options.path.clone();
     let world_format = options.format;
     let generation_start = args.benchmark.then(std::time::Instant::now);
+    let java_1_20_1 = world_format == WorldFormat::JavaAnvil
+        && args.java_version == crate::args::JavaVersion::V1_20_1;
+    crate::world_editor::java_1_20_1::set_enabled(java_1_20_1);
     // World-wide extras (map item, branding, world settings) belong to the
     // first area of a One World.
     let one_world = args.one_world_run.as_ref();
@@ -3437,6 +3440,22 @@ pub fn generate_world_with_options(
             eprintln!("Warning: {}", warning_msg);
             #[cfg(feature = "gui")]
             send_log(LogLevel::Warning, &warning_msg);
+        }
+    }
+
+    // Last, once nothing else writes to level.dat or the maps.
+    if java_1_20_1 {
+        use crate::world_editor::java_1_20_1 as v1_20_1;
+        v1_20_1::finish_world(&output_path)
+            .map_err(|e| format!("Could not take the world back to 1.20.1: {e}"))?;
+        let replaced = v1_20_1::replacement_summary();
+        println!(
+            "World written for Minecraft {}, {} block types replaced.",
+            v1_20_1::VERSION_NAME,
+            replaced.len()
+        );
+        for line in replaced.iter().take(20) {
+            println!("  {line}");
         }
     }
 

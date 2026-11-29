@@ -13,6 +13,7 @@ pub(crate) mod blinear;
 pub(crate) mod common;
 mod hytale;
 pub(crate) mod java;
+pub(crate) mod java_1_20_1;
 mod luanti;
 mod style;
 
