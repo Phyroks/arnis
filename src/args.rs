@@ -132,6 +132,11 @@ pub struct Args {
     #[arg(long, default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub winter: bool,
 
+    /// Also write `create_rails.json` into the world: every track as arnis laid it, with its
+    /// signals, switches and stops, for a Create mod to lay Create track along in game
+    #[arg(long, default_value_t = false)]
+    pub create_rails: bool,
+
     /// Deprecated: terrain is on by default, use --mode geo-only for flat ground.
     /// Accepted as a no-op so existing scripts keep working.
     #[arg(long = "terrain", hide = true)]

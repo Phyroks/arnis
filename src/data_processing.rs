@@ -1689,6 +1689,11 @@ pub fn generate_world_with_options(
     )
     .with_parts(&elements, &bridge_structures, &editor, args.scale);
 
+    // The tracks for `--create-rails`, taken while the elements are still at hand.
+    let create_rails = args
+        .create_rails
+        .then(|| crate::create_rails::Plan::build(&elements, &llbbox, &xzbbox, args.scale));
+
     // Rail centerlines, used to keep catenary masts off neighbouring tracks.
     let rail_mask = railways::collect_at_grade_rail_mask(&elements, &xzbbox);
     // What each track way joins at its ends, so every tile lays the joints alike.
@@ -1962,11 +1967,12 @@ pub fn generate_world_with_options(
             net
         })
         .filter(|net| !net.is_empty() || ship_plan.is_some());
-    // Only trains need the rails' heights; boats find the water themselves.
-    let rail_heights: Option<crate::world_editor::RailHeights> = train_network
+    // Only trains and the Create export need the rails' heights; boats find the water themselves.
+    let rail_heights: Option<crate::world_editor::RailHeights> = (train_network
         .as_ref()
-        .filter(|net| net.train_count() > 0)
-        .map(|_| Arc::new(std::sync::Mutex::new(fnv::FnvHashMap::default())));
+        .is_some_and(|net| net.train_count() > 0)
+        || create_rails.is_some())
+    .then(|| Arc::new(std::sync::Mutex::new(fnv::FnvHashMap::default())));
     if let Some(net) = train_network.as_ref().filter(|net| net.train_count() > 0) {
         println!(
             "  Moving vehicles: {} trains on the rail network",
@@ -3117,6 +3123,25 @@ pub fn generate_world_with_options(
         }
     };
     bench.mark("save");
+
+    if let Some(plan) = &create_rails {
+        // Every editor is done laying rails, so the record is complete.
+        let laid = rail_heights.as_ref().and_then(|h| h.lock().ok());
+        let rail_y =
+            |way: u64, x: i32, z: i32| laid.as_ref().and_then(|m| m.get(&(way, x, z)).copied());
+        match plan.write(&output_path, rail_y) {
+            Ok((path, tracks)) => {
+                println!(
+                    "  Create rails: {tracks} tracks written to {}",
+                    path.display()
+                )
+            }
+            Err(e) => eprintln!(
+                "Warning: Failed to write {}: {e}",
+                crate::create_rails::FILE_NAME
+            ),
+        }
+    }
 
     if args.benchmark {
         let (built, slow) = crate::world_editor::section_counters();
