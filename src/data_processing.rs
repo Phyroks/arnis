@@ -1007,6 +1007,7 @@ pub fn generate_world_with_options(
     let java_1_20_1 = world_format == WorldFormat::JavaAnvil
         && args.java_version == crate::args::JavaVersion::V1_20_1;
     crate::world_editor::java_1_20_1::set_enabled(java_1_20_1);
+    crate::create_rails::set_enabled(args.create_rails);
     // World-wide extras (map item, branding, world settings) belong to the
     // first area of a One World.
     let one_world = args.one_world_run.as_ref();

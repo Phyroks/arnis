@@ -16,7 +16,8 @@ use crate::element_processing::highways::{
 };
 pub use crate::element_processing::rail_track::RailJoins;
 use crate::element_processing::rail_track::{
-    rail_profile, rail_shapes, straight_cells, track_cells, TrackEnd, TrackLevel, TunnelBore,
+    limit_grade, rail_profile, rail_shapes, straight_cells, track_cells, TrackEnd, TrackLevel,
+    TunnelBore,
 };
 use crate::element_processing::tunnel_grade::{
     chains, grade_line, pin_area_edges, planning_order, portal_cuttings, Beside, Bore, CUTTING_GAP,
@@ -336,6 +337,11 @@ fn generate_at_grade_rail(
         },
         RAIL_STEP_COST,
     );
+    // Create track climbs evenly, not a block a cell where a joint sits higher or lower.
+    let beds = match crate::create_rails::max_ramp_grade() {
+        Some(grade) => limit_grade(&beds, grade),
+        None => beds,
+    };
     let shapes = rail_shapes(
         &cells,
         &beds,
@@ -858,12 +864,15 @@ pub fn add_tunnel_footprint(
     }
 }
 
-/// Deck Y per centerline cell, ramping from loose ends up to `level`.
+/// Deck Y per centerline cell, ramping from loose ends up to `level`. `max_grade` (rise over
+/// run) keeps the ramps gentler than the block a cell a vanilla rail can climb; a bridge too
+/// short to reach `level` that way stays lower.
 pub(crate) fn rail_bridge_profile(
     terrain: &[i32],
     level: i32,
     start_internal: bool,
     end_internal: bool,
+    max_grade: Option<f64>,
 ) -> Vec<i32> {
     let total = terrain.len();
     if total == 0 {
@@ -873,16 +882,19 @@ pub(crate) fn rail_bridge_profile(
     let start_ground = terrain[0];
     let end_ground = terrain[last_idx];
 
-    // Ramp length sized so per-cell linear delta stays <= 1 (rail step limit). No horizontal cap:
-    // when needed > total/2 the start/end ramps overlap and min(start, end) below produces a pyramid.
-    let mut needed = 0usize;
+    // Ramp length sized so per-cell linear delta stays <= the grade. No horizontal cap: when
+    // needed > total/2 the start/end ramps overlap and min(start, end) below produces a pyramid.
+    let mut rise = 0;
     if !start_internal {
-        needed = needed.max((level - start_ground).max(0) as usize);
+        rise = rise.max((level - start_ground).max(0));
     }
     if !end_internal {
-        needed = needed.max((level - end_ground).max(0) as usize);
+        rise = rise.max((level - end_ground).max(0));
     }
-    let needed = needed + 1;
+    let needed = match max_grade {
+        Some(grade) if grade > 0.0 => (rise as f64 / grade).ceil() as usize,
+        _ => rise as usize,
+    } + 1;
 
     let raw_ramp = (total as f32 * RAIL_BRIDGE_RAMP_FRACTION) as usize;
     let ramp_length = raw_ramp
@@ -3549,10 +3561,34 @@ mod tests {
 
     #[test]
     fn rail_bridge_profile_ramps_from_loose_ends_only() {
-        let profile = rail_bridge_profile(&[0; 40], 6, false, true);
+        let profile = rail_bridge_profile(&[0; 40], 6, false, true, None);
         assert_eq!(profile[0], 0, "loose end starts on the ground");
         assert!(profile.windows(2).all(|w| (w[1] - w[0]).abs() <= 1));
         assert_eq!(*profile.last().unwrap(), 6, "joined end stays at the level");
+    }
+
+    #[test]
+    fn rail_bridge_ramps_keep_to_the_grade_create_can_lay() {
+        // The short bridges at Erfurt Hbf: 20 cells, loose at both ends, 7 blocks to climb.
+        let grade = crate::create_rails::MAX_RAMP_GRADE;
+        let profile = rail_bridge_profile(&[0; 20], 7, false, false, Some(grade));
+        let run = (1.0 / grade) as usize;
+        for (i, w) in profile.windows(run + 1).enumerate() {
+            assert!(
+                (w[run] - w[0]).abs() <= 1,
+                "at most a block every {run} cells, not {:?} from cell {i}",
+                w
+            );
+        }
+        assert_eq!((profile[0], profile[19]), (0, 0), "both ends on the ground");
+        assert!(
+            *profile.iter().max().unwrap() <= 2,
+            "too short to reach the level"
+        );
+
+        // A long bridge still reaches it.
+        let long = rail_bridge_profile(&[0; 200], 7, false, false, Some(grade));
+        assert_eq!(long[100], 7);
     }
 
     #[test]

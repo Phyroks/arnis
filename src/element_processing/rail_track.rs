@@ -315,6 +315,42 @@ pub(crate) fn straight_cells(
         .collect()
 }
 
+/// `ys` with its ends kept and every stretch between them no steeper than `grade` (rise over
+/// run), where the ends allow it: a joint a few blocks up or down is spread over the run
+/// instead of taken in a handful of one-block steps.
+pub(crate) fn limit_grade(ys: &[i32], grade: f64) -> Vec<i32> {
+    let n = ys.len();
+    if n < 3 || grade <= 0.0 {
+        return ys.to_vec();
+    }
+    let (first, last) = (ys[0] as f64, ys[n - 1] as f64);
+    let mut z: Vec<f64> = ys
+        .iter()
+        .enumerate()
+        .map(|(i, &y)| {
+            // As near the ends as the grade lets a cell be.
+            let from_start = grade * i as f64;
+            let from_end = grade * (n - 1 - i) as f64;
+            let lo = (first - from_start).max(last - from_end);
+            let hi = (first + from_start).min(last + from_end);
+            if lo <= hi {
+                (y as f64).clamp(lo, hi)
+            } else {
+                y as f64
+            }
+        })
+        .collect();
+    for i in 1..n {
+        z[i] = z[i].clamp(z[i - 1] - grade, z[i - 1] + grade);
+    }
+    z[n - 1] = last;
+    for i in (0..n - 1).rev() {
+        z[i] = z[i].clamp(z[i + 1] - grade, z[i + 1] + grade);
+    }
+    z[0] = first;
+    z.into_iter().map(|v| v.round() as i32).collect()
+}
+
 /// Rail bed heights along a run of cells. Each cell takes a height from `range` at what
 /// `cost` charges for it, plus `step` for each change of level; a level changes only
 /// where a rail can climb: on a straight cell, onto a cell that isn't already climbing
@@ -476,6 +512,28 @@ mod tests {
     use super::*;
     use crate::block_definitions::*;
     use crate::osm_parser::ProcessedNode;
+
+    #[test]
+    fn a_joint_four_blocks_down_is_spread_over_the_run() {
+        // Erfurt: track at -49 meeting one at -53 within the last few cells.
+        let mut ys = vec![-49; 40];
+        ys[37] = -51;
+        ys[38] = -52;
+        ys[39] = -53;
+        let out = limit_grade(&ys, 0.125);
+        assert_eq!((out[0], out[39]), (-49, -53), "the ends stay");
+        for (i, w) in out.windows(9).enumerate() {
+            assert!(
+                (w[8] - w[0]).abs() <= 1,
+                "steeper than 1:8 from cell {i}: {w:?}"
+            );
+        }
+        assert_eq!(
+            limit_grade(&[-49; 10], 0.125),
+            vec![-49; 10],
+            "level track stays"
+        );
+    }
 
     fn way(id: u64, nodes: &[(u64, i32, i32)]) -> ProcessedWay {
         ProcessedWay {

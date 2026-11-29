@@ -20,6 +20,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const FILE_NAME: &str = "create_rails.json";
+/// Steepest rail ramp, rise over run, while the rails are laid for Create. Create lays track up
+/// to 1:4; 1:8 leaves room for the curves between its anchors and stays passable for trains on
+/// wet rails. Vanilla rails climb a block every block.
+pub const MAX_RAMP_GRADE: f64 = 0.125;
+
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the Create export, and the gentler ramps it needs, on or off for the run.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The steepest ramp rails may take this run, when it is less than a block a block.
+pub fn max_ramp_grade() -> Option<f64> {
+    ENABLED
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then_some(MAX_RAMP_GRADE)
+}
+
 const FORMAT: &str = "arnis-create-rails";
 const VERSION: u32 = 1;
 /// How far, in blocks, the written polyline may stray from the laid rail blocks.

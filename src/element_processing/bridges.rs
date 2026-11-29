@@ -1604,6 +1604,7 @@ impl BridgeStructureMap {
                                 level,
                                 start_internal,
                                 end_internal,
+                                crate::create_rails::max_ramp_grade(),
                             ),
                             [start_internal, end_internal],
                         ),
