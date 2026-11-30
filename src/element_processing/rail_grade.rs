@@ -698,7 +698,9 @@ fn yards(
     for &c in yard.keys() {
         by_bucket.entry(bucket(c.0, c.1)).or_default().push(c);
     }
-    let mut stretches: Vec<(Vec<(i32, i32)>, Option<f64>)> = Vec::new();
+    // A stretch's cells and its storey.
+    type Stretch = (Vec<(i32, i32)>, Option<f64>);
+    let mut stretches: Vec<Stretch> = Vec::new();
     let mut seen: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
     let mut starts: Vec<(i32, i32)> = yard.keys().copied().collect();
     starts.sort_unstable();
