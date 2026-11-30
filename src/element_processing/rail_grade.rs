@@ -18,9 +18,14 @@
 //! tracks never step against each other. Where two such heights leave too little room between
 //! them, the line climbs between them evenly, steeper than its grade, rather than in a jump.
 //!
-//! Then the lines are planned again, as often as it takes, with room for a train where a tunnel,
-//! or a bridge or tunnel on a lower layer, passes under another track: it lies at least
-//! `CROSSING_CLEARANCE` below that one there, and ramps down to it in time.
+//! A station mapped on storeys (OSM `level`, set across a station where `layer` often is not)
+//! has a yard per storey, `STOREY_HEIGHT` apart; the storey farther from the street's, level 0,
+//! moves to make the room.
+//!
+//! Then the lines are planned again, as often as it takes, with room for a train where tracks
+//! cross on different levels: at least `CROSSING_CLEARANCE` between their rails. Of two storeys
+//! the one farther from the street moves, up or down, with the yard it belongs to; otherwise a
+//! tunnel, or a bridge or tunnel on a lower layer, goes down, ramping to it in time.
 
 use crate::element_processing::rail_track::track_cells;
 use crate::element_processing::rail_track::TrackLevel;
@@ -106,6 +111,13 @@ struct TrackWay<'a> {
     node_cells: Vec<usize>,
     structure: Structure,
     layer: i32,
+    /// The storey of a station it is mapped on (OSM `level`, set across a station, unlike `layer`).
+    storey: Option<f64>,
+}
+
+/// Whether `a` and `b` lie on different storeys of a station, as both are mapped.
+fn storeys_apart(a: &TrackWay, b: &TrackWay) -> bool {
+    matches!((a.storey, b.storey), (Some(x), Some(y)) if (x - y).abs() >= 0.5)
 }
 
 /// Works the profiles out from the elements and the ground (`ground(x, z)`, the terrain height).
@@ -132,6 +144,11 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                     .get("layer")
                     .and_then(|l| l.parse().ok())
                     .unwrap_or(0),
+                storey: w
+                    .tags
+                    .get("level")
+                    .and_then(|l| l.split(';').next())
+                    .and_then(|l| l.trim().parse().ok()),
                 cells,
                 way: w,
             })
@@ -139,34 +156,50 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
         .collect();
     // Most important first, then longest.
     ways.sort_by_key(|t| (line_class(t.way).2, std::cmp::Reverse(t.cells.len())));
-    let yard_heights = yards(&ways, &ground);
-    // Planned once, then again with the room each track passing under another needs there: which
-    // tracks it passes under, and at what height, is only known once all are planned.
+    let mut yard_heights = yards(&ways, &ground, &FnvHashMap::default());
+    // Planned once, then again with the room each track crossing another on another level needs
+    // there: which tracks it crosses, and at what height, is only known once all are planned.
     let mut demands = Demands::default();
     let mut grades = plan_lines(&ways, &yard_heights, &ground, &demands);
     for _ in 0..CROSSING_PASSES {
         let mut changed = false;
-        for (key, top) in crossing_demands(&ways, &grades) {
-            let entry = demands.entry(key).or_insert(f64::INFINITY);
-            if top < *entry {
-                *entry = top;
+        for (key, (lo, hi)) in crossing_demands(&ways, &grades) {
+            let entry = demands
+                .entry(key)
+                .or_insert((f64::NEG_INFINITY, f64::INFINITY));
+            if lo > entry.0 || hi < entry.1 {
+                *entry = (entry.0.max(lo), entry.1.min(hi));
                 changed = true;
             }
         }
         if !changed {
             break;
         }
+        // A station storey that has to rise over a track under it rises as a whole.
+        let mut lifts: FnvHashMap<(i32, i32), f64> = FnvHashMap::default();
+        for t in ways.iter().filter(|t| t.structure == Structure::Ground) {
+            for (j, &c) in t.cells.iter().enumerate() {
+                if let Some(&(lo, _)) = demands.get(&(t.way.id, j)) {
+                    if lo.is_finite() {
+                        let lift = lifts.entry(c).or_insert(lo);
+                        *lift = lift.max(lo);
+                    }
+                }
+            }
+        }
+        yard_heights = yards(&ways, &ground, &lifts);
         grades = plan_lines(&ways, &yard_heights, &ground, &demands);
     }
     grades
 }
 
-/// The most height of a way's cell (way id, cell), where it passes under another track.
-type Demands = FnvHashMap<(u64, usize), f64>;
+/// The least and most height of a way's cell (way id, cell), where it crosses another track.
+type Demands = FnvHashMap<(u64, usize), (f64, f64)>;
 
-/// The room a train needs where a tunnel, or a bridge or tunnel on a lower layer, passes under
-/// another track with too little between: `CROSSING_CLEARANCE` below that one. Only the lower
-/// goes down: lifting a bridge would lift its line out of the stations it runs through.
+/// The room a train needs where tracks cross on different levels with too little between:
+/// `CROSSING_CLEARANCE` between their rails. Of two storeys of a station the one farther from
+/// the street makes the room, up or down; otherwise only the lower goes down, a tunnel or a
+/// bridge on a lower layer: lifting a bridge would lift its line out of the stations around it.
 fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
     let mut at: FnvHashMap<(i32, i32), Vec<(usize, i32)>> = FnvHashMap::default();
     for (w, t) in ways.iter().enumerate() {
@@ -182,11 +215,6 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
         .collect();
     let mut out = Demands::default();
     for (w, t) in ways.iter().enumerate() {
-        // A track on the ground keeps to its station or its ground; lowered in a cutting under
-        // a bridge, it would ramp down for hundreds of blocks beside the tracks next to it.
-        if t.structure == Structure::Ground {
-            continue;
-        }
         let Some(ys) = grades.get(&t.way.id) else {
             continue;
         };
@@ -200,7 +228,18 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                             continue;
                         }
                         let o = &ways[v];
+                        // A track on the ground keeps to its station or its ground, unless it
+                        // is a station's lower storey: lowered in a cutting under a bridge, it
+                        // would ramp down for hundreds of blocks beside the tracks next to it.
+                        if t.structure == Structure::Ground && !storeys_apart(t, o) {
+                            continue;
+                        }
+                        // The storeys of a station tell which lies over the other best, then
+                        // the layers, then a bridge over and a tunnel under the rest.
                         let over = |a: &TrackWay, b: &TrackWay| {
+                            if storeys_apart(a, b) {
+                                return a.storey > b.storey;
+                            }
                             a.layer > b.layer
                                 || (a.layer == b.layer
                                     && ((a.structure == Structure::Bridge
@@ -209,15 +248,27 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                                             && a.structure != Structure::Tunnel)))
                         };
                         let theirs = y as f64;
-                        if over(o, t) && theirs - mine < CROSSING_CLEARANCE {
-                            let top = out.entry((t.way.id, j)).or_insert(f64::INFINITY);
-                            *top = top.min(theirs - CROSSING_CLEARANCE);
+                        // Of two storeys, whether this one is the one to move.
+                        let moves = !storeys_apart(t, o)
+                            || t.storey.unwrap().abs() >= o.storey.unwrap().abs();
+                        let entry = out
+                            .entry((t.way.id, j))
+                            .or_insert((f64::NEG_INFINITY, f64::INFINITY));
+                        if over(o, t) && theirs - mine < CROSSING_CLEARANCE && moves {
+                            entry.1 = entry.1.min(theirs - CROSSING_CLEARANCE);
+                        } else if storeys_apart(t, o)
+                            && over(t, o)
+                            && mine - theirs < CROSSING_CLEARANCE
+                            && moves
+                        {
+                            entry.0 = entry.0.max(theirs + CROSSING_CLEARANCE);
                         }
                     }
                 }
             }
         }
     }
+    out.retain(|_, (lo, hi)| lo.is_finite() || hi.is_finite());
     out
 }
 
@@ -342,13 +393,15 @@ fn plan_lines(
             .iter()
             .map(|c| ground(c.0 .0, c.0 .1) as f64)
             .collect();
-        // Where its tunnels and bridges pass under other tracks, the room a train needs there.
+        // Where it crosses other tracks on another level, the room a train needs there.
+        let mut crossing_lo = vec![f64::NEG_INFINITY; n];
         let mut crossing_hi = vec![f64::INFINITY; n];
         for &(w, _) in &line {
             for j in 0..ways[w].cells.len() {
-                if let Some(&top) = demands.get(&(ways[w].way.id, j)) {
+                if let Some(&(lo, hi)) = demands.get(&(ways[w].way.id, j)) {
                     let i = index[&(w, j)];
-                    crossing_hi[i] = crossing_hi[i].min(top);
+                    crossing_lo[i] = crossing_lo[i].max(lo);
+                    crossing_hi[i] = crossing_hi[i].min(hi);
                 }
             }
         }
@@ -386,8 +439,15 @@ fn plan_lines(
         let joint_pins = pins.clone();
         let joints: Vec<(usize, f64)> = (0..n).filter_map(|i| pins[i].map(|p| (i, p))).collect();
         let decks: Vec<(usize, f64)> = (0..n)
-            .filter(|&j| cells[j].1 == Structure::Bridge)
-            .map(|j| (j, groundh[j] + BRIDGE_CLEARANCE))
+            .filter(|&j| cells[j].1 == Structure::Bridge || crossing_lo[j].is_finite())
+            .map(|j| {
+                let deck = if cells[j].1 == Structure::Bridge {
+                    groundh[j] + BRIDGE_CLEARANCE
+                } else {
+                    f64::NEG_INFINITY
+                };
+                (j, crossing_lo[j].max(deck))
+            })
             .collect();
         // Under a track it crosses, the most it may lie at.
         let tops: Vec<(usize, f64)> = (0..n)
@@ -445,11 +505,12 @@ fn plan_lines(
         let lower: Vec<f64> = cells
             .iter()
             .zip(&groundh)
-            .map(|(c, g)| {
+            .zip(&crossing_lo)
+            .map(|((c, g), &lo)| {
                 if c.1 == Structure::Bridge {
-                    g + BRIDGE_CLEARANCE
+                    lo.max(g + BRIDGE_CLEARANCE)
                 } else {
-                    f64::NEG_INFINITY
+                    lo
                 }
             })
             .collect();
@@ -555,10 +616,19 @@ const YARD_RAMP: usize = 48;
 const YARD_JUMP: f64 = 0.5;
 /// Times a line leaves the yards around its jumps and is planned again.
 const YARD_REPAIRS: usize = 6;
+/// Height between two storeys of a station, rail to rail: a train with the deck over it.
+const STOREY_HEIGHT: f64 = CROSSING_CLEARANCE;
+/// Times the storeys of the stations are moved apart, one pair after another.
+const STOREY_PASSES: usize = 4;
 
 /// The planned height of every track cell in a station or a yard: where tracks lie side by side
 /// they lie level at one height, so neighbouring tracks never step against each other.
-fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i32, i32), f64> {
+/// A cell of `lifts` lifts its station to at least that height.
+fn yards(
+    ways: &[TrackWay],
+    ground: &impl Fn(i32, i32) -> i32,
+    lifts: &FnvHashMap<(i32, i32), f64>,
+) -> FnvHashMap<(i32, i32), f64> {
     let bucket = |x: i32, z: i32| (x.div_euclid(YARD_NEAR), z.div_euclid(YARD_NEAR));
     let on_ground = |t: &TrackWay| t.structure == Structure::Ground;
     // Track cells by bucket: the way they belong to and where they lie.
@@ -579,14 +649,21 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
             .map(move |(w, qx, qz)| (w, qx, qz, (qx - x).pow(2) + (qz - z).pow(2)))
     };
 
+    // Tracks mapped on different storeys of a station are never one yard; one mapped on none
+    // joins whichever it lies among.
+    let compatible = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(x), Some(y)) => (x - y).abs() < 0.5,
+        _ => true,
+    };
+
     // Cells with tracks either side, then the tracks next to them too (the outer ones of a yard).
-    let mut core: Vec<(i32, i32)> = Vec::new();
+    let mut core: Vec<(usize, i32, i32)> = Vec::new();
     let mut nearest: Vec<(usize, i32)> = Vec::new();
     for (w, t) in ways.iter().enumerate().filter(|(_, t)| on_ground(t)) {
         for &(x, z) in &t.cells {
             nearest.clear();
             for (v, _, _, d) in around(x, z) {
-                if v == w {
+                if v == w || !compatible(t.storey, ways[v].storey) {
                     continue;
                 }
                 match nearest.iter_mut().find(|n| n.0 == v) {
@@ -599,32 +676,37 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
                 .filter(|n| (YARD_APART.pow(2)..=YARD_NEAR.pow(2)).contains(&n.1))
                 .count();
             if beside + 1 >= YARD_TRACKS {
-                core.push((x, z));
+                core.push((w, x, z));
             }
         }
     }
-    let mut yard: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
-    for &(x, z) in &core {
-        for (_, qx, qz, d) in around(x, z) {
-            if d <= YARD_NEAR.pow(2) {
-                yard.insert((qx, qz));
+    // Each yard cell with the storey of its track.
+    let mut yard: FnvHashMap<(i32, i32), Option<f64>> = FnvHashMap::default();
+    for &(w, x, z) in &core {
+        for (v, qx, qz, d) in around(x, z) {
+            if d <= YARD_NEAR.pow(2) && compatible(ways[w].storey, ways[v].storey) {
+                let storey = yard.entry((qx, qz)).or_insert(ways[v].storey);
+                if storey.is_none() {
+                    *storey = ways[v].storey;
+                }
             }
         }
     }
 
-    // Stretches of yard: cells within reach of each other.
+    // Stretches of yard: cells within reach of each other, on one storey.
     let mut by_bucket: FnvHashMap<(i32, i32), Vec<(i32, i32)>> = FnvHashMap::default();
-    for &c in &yard {
+    for &c in yard.keys() {
         by_bucket.entry(bucket(c.0, c.1)).or_default().push(c);
     }
-    let mut stretches: Vec<Vec<(i32, i32)>> = Vec::new();
+    let mut stretches: Vec<(Vec<(i32, i32)>, Option<f64>)> = Vec::new();
     let mut seen: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
-    let mut starts: Vec<(i32, i32)> = yard.iter().copied().collect();
+    let mut starts: Vec<(i32, i32)> = yard.keys().copied().collect();
     starts.sort_unstable();
     for start in starts {
         if !seen.insert(start) {
             continue;
         }
+        let mut storey = yard[&start];
         let mut cells = vec![start];
         let mut k = 0;
         while k < cells.len() {
@@ -634,29 +716,34 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
             for dx in -1..=1 {
                 for dz in -1..=1 {
                     for &q in by_bucket.get(&(bx + dx, bz + dz)).into_iter().flatten() {
-                        if (q.0 - x).pow(2) + (q.1 - z).pow(2) <= YARD_NEAR.pow(2) && seen.insert(q)
+                        if (q.0 - x).pow(2) + (q.1 - z).pow(2) > YARD_NEAR.pow(2)
+                            || seen.contains(&q)
+                            || !compatible(storey, yard[&q])
                         {
-                            cells.push(q);
+                            continue;
                         }
+                        seen.insert(q);
+                        storey = storey.or(yard[&q]);
+                        cells.push(q);
                     }
                 }
             }
         }
         if cells.len() >= YARD_CELLS {
-            stretches.push(cells);
+            stretches.push((cells, storey));
         }
     }
 
-    // Stretches close to each other at about the same height are one station, as either side of
-    // its throat: one height for all of them, so no step is left where they meet.
-    let mut sums: Vec<(f64, f64)> = stretches
+    // Stretches close to each other at about the same height, on one storey, are one station, as
+    // either side of its throat: one height for all of them, so no step is left where they meet.
+    let mut sums: Vec<(f64, f64, Option<f64>)> = stretches
         .iter()
-        .map(|cells| {
+        .map(|(cells, storey)| {
             let sum = cells
                 .iter()
                 .map(|c| ground(c.0, c.1) as f64 + 1.0)
                 .sum::<f64>();
-            (sum, cells.len() as f64)
+            (sum, cells.len() as f64, *storey)
         })
         .collect();
     let mut parent: Vec<usize> = (0..stretches.len()).collect();
@@ -668,7 +755,7 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
         k
     }
     let mut coarse: FnvHashMap<(i32, i32), Vec<usize>> = FnvHashMap::default();
-    for (k, cells) in stretches.iter().enumerate() {
+    for (k, (cells, _)) in stretches.iter().enumerate() {
         for c in cells {
             let near = coarse
                 .entry((c.0.div_euclid(YARD_LINK), c.1.div_euclid(YARD_LINK)))
@@ -694,23 +781,72 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
     }
     pairs.sort_unstable();
     pairs.dedup();
-    for (a, b) in pairs {
+    for &(a, b) in &pairs {
         let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
         let mean = |k: usize| sums[k].0 / sums[k].1;
-        if ra != rb && (mean(ra) - mean(rb)).abs() <= YARD_MERGE {
+        if ra != rb
+            && compatible(sums[ra].2, sums[rb].2)
+            && (mean(ra) - mean(rb)).abs() <= YARD_MERGE
+        {
             parent[rb] = ra;
-            sums[ra] = (sums[ra].0 + sums[rb].0, sums[ra].1 + sums[rb].1);
+            sums[ra] = (
+                sums[ra].0 + sums[rb].0,
+                sums[ra].1 + sums[rb].1,
+                sums[ra].2.or(sums[rb].2),
+            );
         }
     }
 
     // Each station lies level at a whole block: a height between two would round up on one
     // track and down on the next.
-    let mut heights = FnvHashMap::default();
-    for (k, cells) in stretches.iter().enumerate() {
+    let mut level: Vec<f64> = (0..stretches.len())
+        .map(|k| (sums[k].0 / sums[k].1).round())
+        .collect();
+    for (k, (cells, _)) in stretches.iter().enumerate() {
         let r = root(&mut parent, k);
-        let level = (sums[r].0 / sums[r].1).round();
+        for c in cells {
+            if let Some(&lift) = lifts.get(c) {
+                level[r] = level[r].max(lift.ceil());
+            }
+        }
+    }
+    // Storeys of one station a storey's height apart: the one farther from the street moves, so
+    // the street level keeps to its ground and the one over it, or under it, makes room.
+    for _ in 0..STOREY_PASSES {
+        let mut moved = false;
+        for &(a, b) in &pairs {
+            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+            let (Some(sa), Some(sb)) = (sums[ra].2, sums[rb].2) else {
+                continue;
+            };
+            if ra == rb || (sa - sb).abs() < 0.5 {
+                continue;
+            }
+            let (up, down, su, sd) = if sa > sb {
+                (ra, rb, sa, sb)
+            } else {
+                (rb, ra, sb, sa)
+            };
+            let room = STOREY_HEIGHT * (su - sd).round().max(1.0);
+            if level[up] - level[down] >= room {
+                continue;
+            }
+            if su.abs() >= sd.abs() {
+                level[up] = level[down] + room;
+            } else {
+                level[down] = level[up] - room;
+            }
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut heights = FnvHashMap::default();
+    for (k, (cells, _)) in stretches.iter().enumerate() {
+        let r = root(&mut parent, k);
         for &c in cells {
-            heights.insert(c, level);
+            heights.insert(c, level[r]);
         }
     }
     heights
@@ -1013,6 +1149,72 @@ mod tests {
         assert!(
             over - under >= CROSSING_CLEARANCE as i32,
             "a train fits under: rails at {over} over {under}"
+        );
+    }
+
+    #[test]
+    fn the_upper_storey_of_a_station_rises_over_the_lower() {
+        use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
+        let node = |id: u64, x: i32, z: i32| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z,
+        };
+        let way = |id: u64, nodes: Vec<ProcessedNode>, extra: &[(&str, &str)]| {
+            let tags = [("railway", "rail")]
+                .iter()
+                .chain(extra)
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            ProcessedElement::Way(ProcessedWay { id, nodes, tags })
+        };
+        // Three upper platform tracks along x on level 1, and the lower station's track crossing
+        // under them on level 0, mapped as a tunnel there, all on level ground: as at Köln
+        // Messe/Deutz. The lower storey is the street's and stays on the ground.
+        let mut elements: Vec<ProcessedElement> = (0..3u64)
+            .map(|k| {
+                let z = 290 + 5 * k as i32;
+                way(
+                    k + 1,
+                    vec![node(10 * k + 1, 0, z), node(10 * k + 2, 600, z)],
+                    &[("level", "1")],
+                )
+            })
+            .collect();
+        elements.push(way(
+            11,
+            vec![node(101, 300, 0), node(102, 300, 200)],
+            &[("level", "0")],
+        ));
+        elements.push(way(
+            12,
+            vec![node(102, 300, 200), node(103, 300, 400)],
+            &[("level", "0"), ("tunnel", "yes"), ("layer", "-1")],
+        ));
+        elements.push(way(
+            13,
+            vec![node(103, 300, 400), node(104, 300, 600)],
+            &[("level", "0")],
+        ));
+        let grades = plan(&elements, |_, _| 64);
+        let (cells, _) = track_cells(match &elements[4] {
+            ProcessedElement::Way(w) => w,
+            _ => unreachable!(),
+        });
+        let under = cells
+            .iter()
+            .position(|&(x, z)| x == 300 && z == 295)
+            .map(|j| grades[&12][j])
+            .unwrap();
+        let over = grades[&2][300];
+        assert!(
+            over - under >= CROSSING_CLEARANCE as i32,
+            "a train fits under the upper storey: rails at {over} over {under}"
+        );
+        assert!(
+            under >= 60,
+            "the lower storey keeps near its ground: {under}"
         );
     }
 
