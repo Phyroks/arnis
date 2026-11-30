@@ -17,6 +17,10 @@
 //! grade to a switch, a level crossing, a bridge or a tunnel that lies otherwise, so neighbouring
 //! tracks never step against each other. Where two such heights leave too little room between
 //! them, the line climbs between them evenly, steeper than its grade, rather than in a jump.
+//!
+//! Then the lines are planned again, as often as it takes, with room for a train where a tunnel,
+//! or a bridge or tunnel on a lower layer, passes under another track: it lies at least
+//! `CROSSING_CLEARANCE` below that one there, and ramps down to it in time.
 
 use crate::element_processing::rail_track::track_cells;
 use crate::element_processing::rail_track::TrackLevel;
@@ -49,6 +53,13 @@ pub fn of(way: u64) -> Option<Vec<i32>> {
 
 /// Least clearance of a bridge deck over the ground under it.
 const BRIDGE_CLEARANCE: f64 = 2.0;
+/// Least height of one track's rails over another's where they cross on different levels: a
+/// train, with the upper track's bed and deck above it.
+const CROSSING_CLEARANCE: f64 = 6.0;
+/// Steepest a line ramps to pass under another track: Create's steepest track, 1 in 8.
+const STEEPEST_RAMP: f64 = 0.125;
+/// Times the lines are planned again for the room their crossings need.
+const CROSSING_PASSES: usize = 3;
 /// How far around a cell a line already done counts as running beside it.
 const BESIDE: i32 = 5;
 /// Farthest a track beside may lie above or below this one's ground and still set its height.
@@ -129,7 +140,94 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
     // Most important first, then longest.
     ways.sort_by_key(|t| (line_class(t.way).2, std::cmp::Reverse(t.cells.len())));
     let yard_heights = yards(&ways, &ground);
+    // Planned once, then again with the room each track passing under another needs there: which
+    // tracks it passes under, and at what height, is only known once all are planned.
+    let mut demands = Demands::default();
+    let mut grades = plan_lines(&ways, &yard_heights, &ground, &demands);
+    for _ in 0..CROSSING_PASSES {
+        let mut changed = false;
+        for (key, top) in crossing_demands(&ways, &grades) {
+            let entry = demands.entry(key).or_insert(f64::INFINITY);
+            if top < *entry {
+                *entry = top;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        grades = plan_lines(&ways, &yard_heights, &ground, &demands);
+    }
+    grades
+}
 
+/// The most height of a way's cell (way id, cell), where it passes under another track.
+type Demands = FnvHashMap<(u64, usize), f64>;
+
+/// The room a train needs where a tunnel, or a bridge or tunnel on a lower layer, passes under
+/// another track with too little between: `CROSSING_CLEARANCE` below that one. Only the lower
+/// goes down: lifting a bridge would lift its line out of the stations it runs through.
+fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
+    let mut at: FnvHashMap<(i32, i32), Vec<(usize, i32)>> = FnvHashMap::default();
+    for (w, t) in ways.iter().enumerate() {
+        if let Some(ys) = grades.get(&t.way.id) {
+            for (j, &c) in t.cells.iter().enumerate() {
+                at.entry(c).or_default().push((w, ys[j]));
+            }
+        }
+    }
+    let nodes: Vec<fnv::FnvHashSet<u64>> = ways
+        .iter()
+        .map(|t| t.way.nodes.iter().map(|n| n.id).collect())
+        .collect();
+    let mut out = Demands::default();
+    for (w, t) in ways.iter().enumerate() {
+        // A track on the ground keeps to its station or its ground; lowered in a cutting under
+        // a bridge, it would ramp down for hundreds of blocks beside the tracks next to it.
+        if t.structure == Structure::Ground {
+            continue;
+        }
+        let Some(ys) = grades.get(&t.way.id) else {
+            continue;
+        };
+        for (j, &(x, z)) in t.cells.iter().enumerate() {
+            let mine = ys[j] as f64;
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    for &(v, y) in at.get(&(x + dx, z + dz)).into_iter().flatten() {
+                        // Tracks sharing a node meet there, at a switch or a joint.
+                        if v == w || !nodes[w].is_disjoint(&nodes[v]) {
+                            continue;
+                        }
+                        let o = &ways[v];
+                        let over = |a: &TrackWay, b: &TrackWay| {
+                            a.layer > b.layer
+                                || (a.layer == b.layer
+                                    && ((a.structure == Structure::Bridge
+                                        && b.structure != Structure::Bridge)
+                                        || (b.structure == Structure::Tunnel
+                                            && a.structure != Structure::Tunnel)))
+                        };
+                        let theirs = y as f64;
+                        if over(o, t) && theirs - mine < CROSSING_CLEARANCE {
+                            let top = out.entry((t.way.id, j)).or_insert(f64::INFINITY);
+                            *top = top.min(theirs - CROSSING_CLEARANCE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Plans every line of `ways` in turn, keeping to the `demands` of crossings.
+fn plan_lines(
+    ways: &[TrackWay],
+    yard_heights: &FnvHashMap<(i32, i32), f64>,
+    ground: &impl Fn(i32, i32) -> i32,
+    demands: &Demands,
+) -> Grades {
     // Ends of ways by node, to join ways that only meet end to end.
     let mut ends: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut anywhere: HashMap<u64, usize> = HashMap::new();
@@ -244,6 +342,16 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
             .iter()
             .map(|c| ground(c.0 .0, c.0 .1) as f64)
             .collect();
+        // Where its tunnels and bridges pass under other tracks, the room a train needs there.
+        let mut crossing_hi = vec![f64::INFINITY; n];
+        for &(w, _) in &line {
+            for j in 0..ways[w].cells.len() {
+                if let Some(&top) = demands.get(&(ways[w].way.id, j)) {
+                    let i = index[&(w, j)];
+                    crossing_hi[i] = crossing_hi[i].min(top);
+                }
+            }
+        }
         // Where the line joins one done before (a switch, a joint) it keeps that one's height. Only
         // at nodes the two share: tracks crossing at different levels don't meet.
         let mut pins: Vec<Option<f64>> = vec![None; n];
@@ -281,6 +389,11 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
             .filter(|&j| cells[j].1 == Structure::Bridge)
             .map(|j| (j, groundh[j] + BRIDGE_CLEARANCE))
             .collect();
+        // Under a track it crosses, the most it may lie at.
+        let tops: Vec<(usize, f64)> = (0..n)
+            .filter(|&j| crossing_hi[j].is_finite())
+            .map(|j| (j, crossing_hi[j]))
+            .collect();
         let ramp = grade;
         let mut previous: Option<(usize, f64)> = None;
         for (i, &(c, structure, _)) in cells.iter().enumerate() {
@@ -293,6 +406,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
             let room = |j: usize, rise: f64| rise <= i.abs_diff(j) as f64 * ramp;
             if joints.iter().all(|&(j, p)| room(j, (p - h).abs()))
                 && decks.iter().all(|&(j, low)| room(j, low - h))
+                && tops.iter().all(|&(j, top)| room(j, h - top))
                 && previous.is_none_or(|(j, p)| room(j, (p - h).abs()))
             {
                 pins[i] = Some(h);
@@ -339,6 +453,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 }
             })
             .collect();
+        let upper = crossing_hi;
         // Where yards at different heights, or a yard and a switch, still leave no room for a
         // ramp, so the line would jump, it leaves the yards around the jump for one; failing
         // that it is planned as if there were no yard.
@@ -356,7 +471,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                         in_yard[i] = *p;
                     }
                 }
-                planned = profile(&in_yard, &pins, window, grade, &lower);
+                planned = profile(&in_yard, &pins, window, grade, &lower, &upper);
                 let at = jumps(&planned);
                 if at.is_empty() {
                     break;
@@ -371,7 +486,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                     }
                 }
             }
-            let free = profile(&target, &joint_pins, window, grade, &lower);
+            let free = profile(&target, &joint_pins, window, grade, &lower, &upper);
             if jumps(&planned).len() > jumps(&free).len() {
                 free
             } else {
@@ -632,14 +747,16 @@ fn fill_gaps(target: &mut [f64], ground: &[f64]) {
     }
 }
 
-/// `target` averaged over ±`window` cells, through its `pins` exactly, no lower than `lower`
-/// and never steeper than `grade` (rise over run) where the pins allow it.
+/// `target` averaged over ±`window` cells, through its `pins` exactly, no lower than `lower`,
+/// no higher than `upper` and never steeper than `grade` (rise over run) where the pins allow
+/// it.
 pub(crate) fn profile(
     target: &[f64],
     pins: &[Option<f64>],
     window: usize,
     grade: f64,
     lower: &[f64],
+    upper: &[f64],
 ) -> Vec<f64> {
     let n = target.len();
     if n == 0 {
@@ -693,15 +810,34 @@ pub(crate) fn profile(
             *r = r.max(needed);
         }
     }
-    // Within reach of every pin at the grade, so the passes below can hold it between them: far
-    // from that, as the average can lie next to a pin, they would leave a jump there.
-    let mut hi = vec![f64::INFINITY; n];
-    let mut lo = vec![f64::NEG_INFINITY; n];
+    // Likewise down from a pin to where it has to pass under another track, as steep as that
+    // takes up to the steepest ramp Create lays.
+    for b in (0..n).filter(|&b| upper[b].is_finite()) {
+        let before = pinned.iter().rev().find(|&&p| p < b);
+        let after = pinned.iter().find(|&&p| p > b);
+        for &a in before.into_iter().chain(after) {
+            let drop = pins[a].unwrap() - upper[b];
+            if drop <= 0.0 {
+                continue;
+            }
+            let needed = (drop / a.abs_diff(b) as f64).min(STEEPEST_RAMP);
+            let (from, to) = (a.min(b), a.max(b));
+            for r in &mut rise[from + 1..=to] {
+                *r = r.max(needed);
+            }
+        }
+    }
+    // Within reach of every pin and every bound at the grade, so the passes below can hold it
+    // between them: far from that, as the average can lie next to a pin or under a deck, they
+    // would leave a jump there; this way the line ramps to them in time.
+    let mut hi = upper.to_vec();
+    let mut lo = lower.to_vec();
     for i in 0..n {
         if let Some(p) = pins[i] {
             (hi[i], lo[i]) = (p, p);
         } else if i > 0 {
-            (hi[i], lo[i]) = (hi[i - 1] + rise[i], lo[i - 1] - rise[i]);
+            hi[i] = hi[i].min(hi[i - 1] + rise[i]);
+            lo[i] = lo[i].max(lo[i - 1] - rise[i]);
         }
     }
     for i in (0..last).rev() {
@@ -710,15 +846,16 @@ pub(crate) fn profile(
             lo[i] = lo[i].max(lo[i + 1] - rise[i + 1]);
         }
     }
-    for i in 0..n {
-        z[i] = z[i].clamp(lo[i].min(hi[i]), hi[i].max(lo[i]));
+    let within = |i: usize, y: f64| y.clamp(lo[i].min(hi[i]), hi[i].max(lo[i]));
+    for (i, y) in z.iter_mut().enumerate() {
+        *y = within(i, *y);
     }
     for _ in 0..4 {
         for i in 0..n {
             if let Some(p) = pins[i] {
                 z[i] = p;
             } else {
-                z[i] = z[i].max(lower[i]);
+                z[i] = within(i, z[i]);
             }
         }
         for i in 1..n {
@@ -747,7 +884,7 @@ mod tests {
             .collect();
         let pins = vec![None; 300];
         let low = vec![f64::NEG_INFINITY; 300];
-        let z = profile(&ground, &pins, 45, 0.035, &low);
+        let z = profile(&ground, &pins, 45, 0.035, &low, &vec![f64::INFINITY; 300]);
         for w in z.windows(2) {
             assert!((w[1] - w[0]).abs() <= 0.035 + 1e-9);
         }
@@ -781,7 +918,14 @@ mod tests {
                 }
             })
             .collect();
-        let z = profile(&target, &vec![None; 300], 60, 0.025, &lower);
+        let z = profile(
+            &target,
+            &vec![None; 300],
+            60,
+            0.025,
+            &lower,
+            &vec![f64::INFINITY; 300],
+        );
         assert!(
             z[150] > 70.0 && z[150] < 72.0,
             "the deck crosses at the banks' height: {}",
@@ -828,13 +972,65 @@ mod tests {
     }
 
     #[test]
+    fn a_tunnel_under_a_track_leaves_room_for_a_train() {
+        use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
+        let node = |id: u64, x: i32, z: i32| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z,
+        };
+        let way = |id: u64, nodes: Vec<ProcessedNode>, extra: &[(&str, &str)]| {
+            let tags = [("railway", "rail")]
+                .iter()
+                .chain(extra)
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            ProcessedElement::Way(ProcessedWay { id, nodes, tags })
+        };
+        // A line along x on level ground, and across it a tunnel between two open stretches.
+        let elements = vec![
+            way(1, vec![node(1, 0, 300), node(2, 600, 300)], &[]),
+            way(2, vec![node(11, 300, 0), node(12, 300, 200)], &[]),
+            way(
+                3,
+                vec![node(12, 300, 200), node(13, 300, 400)],
+                &[("tunnel", "yes"), ("layer", "-1")],
+            ),
+            way(4, vec![node(13, 300, 400), node(14, 300, 600)], &[]),
+        ];
+        let grades = plan(&elements, |_, _| 64);
+        let over = grades[&1][300];
+        let (cells, _) = track_cells(match &elements[2] {
+            ProcessedElement::Way(w) => w,
+            _ => unreachable!(),
+        });
+        let under = cells
+            .iter()
+            .position(|&(x, z)| x == 300 && z == 300)
+            .map(|j| grades[&3][j])
+            .unwrap();
+        assert!(
+            over - under >= CROSSING_CLEARANCE as i32,
+            "a train fits under: rails at {over} over {under}"
+        );
+    }
+
+    #[test]
     fn pins_too_far_apart_in_height_are_climbed_evenly_not_jumped() {
         // Seven blocks over 100 cells is more than the grade allows.
         let mut pins = vec![None; 300];
         pins[50] = Some(64.0);
         pins[150] = Some(57.0);
         let target = vec![60.0; 300];
-        let z = profile(&target, &pins, 40, 0.02, &vec![f64::NEG_INFINITY; 300]);
+        let z = profile(
+            &target,
+            &pins,
+            40,
+            0.02,
+            &vec![f64::NEG_INFINITY; 300],
+            &vec![f64::INFINITY; 300],
+        );
         assert_eq!((z[50], z[150]), (64.0, 57.0));
         for w in z.windows(2) {
             assert!((w[1] - w[0]).abs() <= 0.07 + 1e-9, "{} to {}", w[0], w[1]);
@@ -847,7 +1043,14 @@ mod tests {
         let mut pins = vec![None; 200];
         pins[0] = Some(64.0);
         pins[199] = Some(68.0);
-        let z = profile(&target, &pins, 30, 0.025, &vec![f64::NEG_INFINITY; 200]);
+        let z = profile(
+            &target,
+            &pins,
+            30,
+            0.025,
+            &vec![f64::NEG_INFINITY; 200],
+            &vec![f64::INFINITY; 200],
+        );
         assert_eq!((z[0], z[199]), (64.0, 68.0));
         for w in z.windows(2) {
             assert!((w[1] - w[0]).abs() <= 0.025 + 1e-9);
