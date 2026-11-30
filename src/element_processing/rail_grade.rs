@@ -9,7 +9,12 @@
 //! straight across bridges and through tunnels, is averaged over a long window and held to the
 //! steepest gradient its kind of line allows. A line touching one already done keeps its height
 //! there, and one running beside it (same kind of structure, same layer) takes its height, so
-//! the tracks of a station or a double-track line lie level with each other.
+//! the tracks of a double-track line or a viaduct lie level with each other.
+//!
+//! Stations and yards, where three or more tracks run side by side, are worked out first and
+//! each gets one plane: level across its tracks, rising along them as its ground does. Their
+//! tracks keep to it wherever they can still ramp at their own grade to a switch, a bridge or a
+//! tunnel that lies otherwise, so neighbouring tracks step up or down together, not one by one.
 
 use crate::element_processing::rail_track::track_cells;
 use crate::element_processing::rail_track::TrackLevel;
@@ -121,6 +126,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
         .collect();
     // Most important first, then longest.
     ways.sort_by_key(|t| (line_class(t.way).2, std::cmp::Reverse(t.cells.len())));
+    let yard_heights = yards(&ways, &ground);
 
     // Ends of ways by node, to join ways that only meet end to end.
     let mut ends: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -246,9 +252,50 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 }
             }
         }
+        // In a station or yard every track keeps to the yard's one plane, but for the ramp down
+        // into a tunnel the line leaves it.
+        let mut to_structure = vec![usize::MAX; n];
+        for order in [(0..n).collect::<Vec<_>>(), (0..n).rev().collect::<Vec<_>>()] {
+            let mut last = None;
+            for i in order {
+                if cells[i].1 == Structure::Tunnel {
+                    last = Some(i);
+                }
+                if let Some(l) = last {
+                    to_structure[i] = to_structure[i].min(i.abs_diff(l));
+                }
+            }
+        }
+        // A switch onto a track that left the plane keeps that track's height, and a bridge deck
+        // keeps clear of the ground: the line keeps to the plane only where it can still ramp at
+        // its own grade from there to them, and from one stretch of plane to the next.
+        let joint_pins = pins.clone();
+        let joints: Vec<(usize, f64)> = (0..n).filter_map(|i| pins[i].map(|p| (i, p))).collect();
+        let decks: Vec<(usize, f64)> = (0..n)
+            .filter(|&j| cells[j].1 == Structure::Bridge)
+            .map(|j| (j, groundh[j] + BRIDGE_CLEARANCE))
+            .collect();
+        let ramp = grade;
+        let mut previous: Option<(usize, f64)> = None;
+        for (i, &(c, structure, _)) in cells.iter().enumerate() {
+            if structure != Structure::Ground || to_structure[i] <= YARD_RAMP {
+                continue;
+            }
+            let Some(&h) = yard_heights.get(&c) else {
+                continue;
+            };
+            let room = |j: usize, rise: f64| rise <= i.abs_diff(j) as f64 * ramp;
+            if joints.iter().all(|&(j, p)| room(j, (p - h).abs()))
+                && decks.iter().all(|&(j, low)| room(j, low - h))
+                && previous.is_none_or(|(j, p)| room(j, (p - h).abs()))
+            {
+                pins[i] = Some(h);
+                previous = Some((i, h));
+            }
+        }
         let mut target: Vec<f64> = vec![f64::NAN; n];
         for (i, &((x, z), structure, layer)) in cells.iter().enumerate() {
-            if pins[i].is_some() || structure != Structure::Ground {
+            if joint_pins[i].is_some() || structure != Structure::Ground {
                 continue;
             }
             // Beside a track at about its own ground the line lies level with it; one on the
@@ -258,12 +305,23 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 .filter(|y| (y - own).abs() < BESIDE_REACH)
                 .unwrap_or(own);
         }
-        for (i, p) in pins.iter().enumerate() {
+        for (i, p) in joint_pins.iter().enumerate() {
             if let Some(p) = p {
                 target[i] = *p;
             }
         }
         fill_gaps(&mut target, &groundh);
+        // Beside a bridge or a tunnel done before, as on a viaduct of several tracks, the line
+        // runs level with it rather than straight between its own ends.
+        for (i, &((x, z), structure, layer)) in cells.iter().enumerate() {
+            if pins[i].is_none() && structure != Structure::Ground {
+                if let Some(y) = beside(&assigned, x, z, structure, layer)
+                    .filter(|y| (y - target[i]).abs() < BESIDE_REACH)
+                {
+                    target[i] = y;
+                }
+            }
+        }
         let lower: Vec<f64> = cells
             .iter()
             .zip(&groundh)
@@ -275,7 +333,28 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 }
             })
             .collect();
-        let profile = profile(&target, &pins, window, grade, &lower);
+        let mut in_yard = target.clone();
+        for (i, p) in pins.iter().enumerate() {
+            if let Some(p) = p {
+                in_yard[i] = *p;
+            }
+        }
+        // Where the yard's plane still leaves no room for a ramp, so the line would jump, it is
+        // planned as if there were no yard.
+        let profile = {
+            let jumps = |p: &[f64]| {
+                p.windows(2)
+                    .filter(|w| (w[1] - w[0]).abs() > YARD_JUMP)
+                    .count()
+            };
+            let planned = profile(&in_yard, &pins, window, grade, &lower);
+            let free = profile(&target, &joint_pins, window, grade, &lower);
+            if jumps(&planned) > jumps(&free) {
+                free
+            } else {
+                planned
+            }
+        };
 
         for (i, &((x, z), structure, layer)) in cells.iter().enumerate() {
             assigned
@@ -317,6 +396,148 @@ fn beside(
         }
     }
     best.map(|b| b.1)
+}
+
+/// Farthest another track lies from one it runs beside in a yard.
+const YARD_NEAR: i32 = 8;
+/// Nearest it lies: closer is the same track running on in another way.
+const YARD_APART: i32 = 3;
+/// Tracks side by side, the one itself counted, that make a station or a yard.
+const YARD_TRACKS: usize = 3;
+/// Fewest track cells a yard has; fewer are a crossover or a short siding.
+const YARD_CELLS: usize = 600;
+/// Cells before a tunnel a track leaves its yard's plane to ramp down.
+const YARD_RAMP: usize = 48;
+/// Most a line planned to a yard's plane may change height from one cell to the next.
+const YARD_JUMP: f64 = 0.5;
+/// Steepest a yard rises along its length.
+const YARD_GRADE: f64 = 0.02;
+
+/// The planned height of every track cell in a station or a yard: where tracks lie side by side
+/// they keep to one plane, level across the tracks and rising evenly along them as the ground
+/// does, so neighbouring tracks lie level with each other and step up or down together.
+fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i32, i32), f64> {
+    let bucket = |x: i32, z: i32| (x.div_euclid(YARD_NEAR), z.div_euclid(YARD_NEAR));
+    let on_ground = |t: &TrackWay| t.structure == Structure::Ground;
+    // Track cells by bucket: the way they belong to and where they lie.
+    type Bucketed = FnvHashMap<(i32, i32), Vec<(usize, i32, i32)>>;
+    let mut grid: Bucketed = FnvHashMap::default();
+    for (w, t) in ways.iter().enumerate().filter(|(_, t)| on_ground(t)) {
+        for &(x, z) in &t.cells {
+            grid.entry(bucket(x, z)).or_default().push((w, x, z));
+        }
+    }
+    let around = |x: i32, z: i32| {
+        let (bx, bz) = bucket(x, z);
+        (-1..=1)
+            .flat_map(move |dx| (-1..=1).map(move |dz| (bx + dx, bz + dz)))
+            .filter_map(|b| grid.get(&b))
+            .flatten()
+            .copied()
+            .map(move |(w, qx, qz)| (w, qx, qz, (qx - x).pow(2) + (qz - z).pow(2)))
+    };
+
+    // Cells with tracks either side, then the tracks next to them too (the outer ones of a yard).
+    let mut core: Vec<(i32, i32)> = Vec::new();
+    let mut nearest: Vec<(usize, i32)> = Vec::new();
+    for (w, t) in ways.iter().enumerate().filter(|(_, t)| on_ground(t)) {
+        for &(x, z) in &t.cells {
+            nearest.clear();
+            for (v, _, _, d) in around(x, z) {
+                if v == w {
+                    continue;
+                }
+                match nearest.iter_mut().find(|n| n.0 == v) {
+                    Some(n) => n.1 = n.1.min(d),
+                    None => nearest.push((v, d)),
+                }
+            }
+            let beside = nearest
+                .iter()
+                .filter(|n| (YARD_APART.pow(2)..=YARD_NEAR.pow(2)).contains(&n.1))
+                .count();
+            if beside + 1 >= YARD_TRACKS {
+                core.push((x, z));
+            }
+        }
+    }
+    let mut yard: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
+    for &(x, z) in &core {
+        for (_, qx, qz, d) in around(x, z) {
+            if d <= YARD_NEAR.pow(2) {
+                yard.insert((qx, qz));
+            }
+        }
+    }
+
+    // Each yard, cells within reach of each other, gets its plane.
+    let mut by_bucket: FnvHashMap<(i32, i32), Vec<(i32, i32)>> = FnvHashMap::default();
+    for &c in &yard {
+        by_bucket.entry(bucket(c.0, c.1)).or_default().push(c);
+    }
+    let mut heights = FnvHashMap::default();
+    let mut seen: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
+    let mut starts: Vec<(i32, i32)> = yard.iter().copied().collect();
+    starts.sort_unstable();
+    for start in starts {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut cells = vec![start];
+        let mut k = 0;
+        while k < cells.len() {
+            let (x, z) = cells[k];
+            k += 1;
+            let (bx, bz) = bucket(x, z);
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    for &q in by_bucket.get(&(bx + dx, bz + dz)).into_iter().flatten() {
+                        if (q.0 - x).pow(2) + (q.1 - z).pow(2) <= YARD_NEAR.pow(2) && seen.insert(q)
+                        {
+                            cells.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        if cells.len() < YARD_CELLS {
+            continue;
+        }
+        // Its length runs along the main axis of its cells.
+        let n = cells.len() as f64;
+        let (mx, mz) = cells.iter().fold((0.0, 0.0), |(a, b), c| {
+            (a + c.0 as f64 / n, b + c.1 as f64 / n)
+        });
+        let (mut sxx, mut szz, mut sxz) = (0.0, 0.0, 0.0);
+        for c in &cells {
+            let (dx, dz) = (c.0 as f64 - mx, c.1 as f64 - mz);
+            sxx += dx * dx;
+            szz += dz * dz;
+            sxz += dx * dz;
+        }
+        let angle = 0.5 * (2.0 * sxz).atan2(sxx - szz);
+        let along =
+            |c: (i32, i32)| (c.0 as f64 - mx) * angle.cos() + (c.1 as f64 - mz) * angle.sin();
+        let ys: Vec<f64> = cells
+            .iter()
+            .map(|c| ground(c.0, c.1) as f64 + 1.0)
+            .collect();
+        let m = ys.len() as f64;
+        let mean = ys.iter().sum::<f64>() / m;
+        let middle = cells.iter().map(|&c| along(c)).sum::<f64>() / m;
+        let (mut sty, mut stt) = (0.0, 0.0);
+        for (c, y) in cells.iter().zip(&ys) {
+            let t = along(*c) - middle;
+            sty += t * (y - mean);
+            stt += t * t;
+        }
+        let slope = (sty / stt.max(1e-9)).clamp(-YARD_GRADE, YARD_GRADE);
+        let plane = |c: (i32, i32)| mean + slope * (along(c) - middle);
+        for &c in &cells {
+            heights.insert(c, plane(c));
+        }
+    }
+    heights
 }
 
 /// Bridges and tunnels have no ground to follow: across them the line runs straight between the
@@ -475,6 +696,44 @@ mod tests {
             "the deck crosses at the banks' height: {}",
             z[150]
         );
+    }
+
+    #[test]
+    fn the_tracks_of_a_yard_on_a_slope_lie_level_with_each_other() {
+        use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
+        // Three yard tracks five blocks apart, on ground rising a block with every block across
+        // them and gently along them.
+        let node = |id: u64, x: i32, z: i32| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z,
+        };
+        let tags: HashMap<String, String> = [("railway", "rail"), ("service", "yard")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let elements: Vec<ProcessedElement> = (0..3u64)
+            .map(|k| {
+                let z = 5 * k as i32;
+                ProcessedElement::Way(ProcessedWay {
+                    id: k + 1,
+                    nodes: vec![node(10 * k + 1, 0, z), node(10 * k + 2, 400, z)],
+                    tags: tags.clone(),
+                })
+            })
+            .collect();
+        let grades = plan(&elements, |x, z| 60 + z + x / 100);
+        let ys: Vec<&Vec<i32>> = (1..=3).map(|id| &grades[&id]).collect();
+        for i in 50..350 {
+            assert!(
+                ys[0][i] == ys[1][i] && ys[1][i] == ys[2][i],
+                "cell {i}: {} {} {}",
+                ys[0][i],
+                ys[1][i],
+                ys[2][i]
+            );
+        }
     }
 
     #[test]
