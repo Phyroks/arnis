@@ -476,6 +476,8 @@ struct TrackCell {
     tunnel: bool,
     /// The deck a bridge's track lies on here.
     deck: Option<i32>,
+    /// The height its rail is planned at for Create's track (`--create-rails`), if it is.
+    planned: Option<i32>,
     /// Which way the track runs here, as a unit vector.
     dir: (f32, f32),
 }
@@ -1107,6 +1109,8 @@ impl StationIndex {
                     RailDeck::Own(d) => d.ys.clone(),
                     RailDeck::Carried(ys) => ys.clone(),
                 });
+            let planned = crate::element_processing::rail_grade::of(way.id)
+                .filter(|ys| ys.len() == cells.len());
             if level == TrackLevel::Tunnel
                 && cells.iter().any(|&(x, z)| near.contains(&(x >> 4, z >> 4)))
             {
@@ -1132,6 +1136,7 @@ impl StationIndex {
                     z,
                     tunnel: level == TrackLevel::Tunnel,
                     deck,
+                    planned: planned.as_ref().map(|ys| ys[i]),
                     dir: (dx / len, dz / len),
                 });
             }
@@ -1424,9 +1429,22 @@ impl StationIndex {
             .filter_map(|t| t.deck.map(|d| (t.x, t.z, d + 1)))
             .collect();
         let elevated = !low && decks.len() * 2 > tracks.len().max(1);
+        // Where Create's track is planned (`--create-rails`), the platform keeps to its rails:
+        // a station lies level there, or a storey over the street, not on its ground.
+        let planned: Vec<(i32, i32, i32)> = tracks
+            .iter()
+            .filter_map(|t| t.planned.map(|y| (t.x, t.z, y)))
+            .collect();
+        let follows_plan = !low && planned.len() * 2 > tracks.len().max(1);
 
-        // The deck's level, or a linear fit to the ground that stays flat on gentle ground.
-        let samples: Vec<(f64, f64)> = if elevated {
+        // The planned rails' level, the deck's, or a linear fit to the ground that stays flat on
+        // gentle ground.
+        let samples: Vec<(f64, f64)> = if follows_plan {
+            planned
+                .iter()
+                .map(|&(x, z, y)| (frame.along(x, z), y as f64))
+                .collect()
+        } else if elevated {
             decks
                 .iter()
                 .map(|&(x, z, y)| (frame.along(x, z), y as f64))
