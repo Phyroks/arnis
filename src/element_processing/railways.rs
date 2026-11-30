@@ -123,6 +123,9 @@ const RAIL_STEP_COST: f64 = 2.5;
 const RAIL_BED_REACH: i32 = 10;
 /// What a rail pays per cell it sits a block into or onto a road, against a block of cut.
 const ROAD_SHIFT_COST: f64 = 4.0;
+/// Farthest a road lies above or below a planned rail's bed and still meets it at a level
+/// crossing; farther, one passes over the other.
+const ROAD_PASSES: i32 = 1;
 /// Cells the steepest tunnel ramp runs for each block it drops from a portal: 1:4 for minecarts,
 /// for Create's track the 1:8 its other ramps keep to.
 fn tunnel_ramp_run() -> i32 {
@@ -373,6 +376,7 @@ fn generate_at_grade_rail(
     // Create track climbs evenly: the line's planned profile when there is one, the bed a block
     // under the rail; otherwise at least no block a cell where a joint sits higher or lower.
     let planned = crate::element_processing::rail_grade::of(element.id).filter(|g| g.len() == n);
+    let has_plan = planned.is_some();
     let beds = match (planned, crate::create_rails::max_ramp_grade()) {
         (Some(grade), _) => grade.iter().map(|y| y - 1).collect(),
         (None, Some(grade)) => limit_grade(&beds, grade),
@@ -388,6 +392,16 @@ fn generate_at_grade_rail(
     for (i, &(x, z)) in cells.iter().enumerate() {
         let bed = beds[i];
         let lays = lays_cell(&ends, n, i);
+        // A road well above or below a planned rail crosses it on a bridge or in an underpass,
+        // not at a level crossing: the rail keeps to its plan and the road is left as it is.
+        if has_plan && matches!(held[i], Held::Road(r) if (r - bed).abs() > ROAD_PASSES) {
+            editor.set_block_absolute(GRAVEL, x, bed, z, None, None);
+            if lays {
+                editor.set_block_absolute(shapes[i], x, bed + 1, z, Some(RAIL_CLEARS), None);
+            }
+            editor.register_rail(element.id, x, z, bed + 1);
+            continue;
+        }
         match held[i] {
             Held::Free => {
                 // The ground pass then cuts or fills the terrain to the bed.
