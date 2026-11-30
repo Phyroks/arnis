@@ -47,6 +47,7 @@ pub mod plane_bodies;
 pub mod plantations;
 pub mod power;
 pub mod raceways;
+pub mod rail_grade;
 pub mod rail_track;
 pub mod railways;
 pub mod road_detail;

@@ -35,7 +35,9 @@ const CATENARY_WIRE_HEIGHT: i32 = 6;
 /// Vertical offset in blocks from the terrain surface to the tunnel ceiling.
 const RAIL_TUNNEL_DEPTH: i32 = 3;
 /// Surface to the floor of a rail tunnel.
-pub(crate) const RAIL_TUNNEL_FLOOR_DEPTH: i32 = RAIL_TUNNEL_DEPTH + INTERIOR_HEIGHT + 1;
+pub(crate) fn rail_tunnel_floor_depth() -> i32 {
+    bore().3 + interior_height() + 1
+}
 
 pub(crate) const RAIL_BRIDGE_FLAT_CLEARANCE: i32 = 4;
 pub(crate) const RAIL_BRIDGE_DIP_THRESHOLD: i32 = 4;
@@ -64,14 +66,36 @@ const RAIL_TRACK_TYPES: &[&str] = &[
     "disused",
 ];
 
-/// Half-width of the outer stone shell (total footprint = 2 * WALL_RADIUS + 1 = 5).
-const WALL_RADIUS: i32 = 2;
+// A rail tunnel's bore, per track: shell and air half-widths, interior height and the cover
+// over its ceiling. For minecarts: 3 blocks of air wide, the rail and 3 above it, under 3 of
+// cover. For Create's trains (`--create-rails`): 7 wide and the rail and 6 above, so two
+// side-by-side tracks make a hall about as wide as a real double-track tunnel (12 m), under 2
+// of cover to stay within the room the terrain fit keeps (`BORE_ROOM`).
+const MINECART_BORE: (i32, i32, i32, i32) = (2, 1, 4, RAIL_TUNNEL_DEPTH);
+const CREATE_BORE: (i32, i32, i32, i32) = (4, 3, 7, 2);
 
-/// Half-width of the interior air space (total air width = 2 * AIR_RADIUS + 1 = 3).
-const AIR_RADIUS: i32 = 1;
+fn bore() -> (i32, i32, i32, i32) {
+    if crate::create_rails::enabled() {
+        CREATE_BORE
+    } else {
+        MINECART_BORE
+    }
+}
 
-/// Number of interior Y-levels (rail + 3 air = 4 blocks for minecart clearance).
-const INTERIOR_HEIGHT: i32 = 4;
+/// Half-width of the outer stone shell (total footprint = 2 * wall_radius() + 1).
+fn wall_radius() -> i32 {
+    bore().0
+}
+
+/// Half-width of the interior air space (total air width = 2 * air_radius() + 1).
+fn air_radius() -> i32 {
+    bore().1
+}
+
+/// Number of interior Y-levels: the rail and the air above it.
+fn interior_height() -> i32 {
+    bore().2
+}
 
 /// Interval in centerline points between ceiling lights.
 const LIGHT_INTERVAL: usize = 8;
@@ -99,11 +123,18 @@ const RAIL_STEP_COST: f64 = 2.5;
 const RAIL_BED_REACH: i32 = 10;
 /// What a rail pays per cell it sits a block into or onto a road, against a block of cut.
 const ROAD_SHIFT_COST: f64 = 4.0;
-/// Cells the steepest tunnel ramp runs for each block it drops from a portal.
-const TUNNEL_RAMP_RUN: i32 = 4;
+/// Cells the steepest tunnel ramp runs for each block it drops from a portal: 1:4 for minecarts,
+/// for Create's track the 1:8 its other ramps keep to.
+fn tunnel_ramp_run() -> i32 {
+    match crate::create_rails::max_ramp_grade() {
+        Some(grade) => (1.0 / grade).round() as i32,
+        None => 4,
+    }
+}
 // The terrain fit leaves `BORE_ROOM` between the deepest bed and the lowest a bed can lie,
-// which is the lowest a floor can lie, `RAIL_TUNNEL_DEPTH + INTERIOR_HEIGHT + 1` under it.
-const _: () = assert!(RAIL_TUNNEL_DEPTH + INTERIOR_HEIGHT < crate::water_depth::BORE_ROOM);
+// which is the lowest a floor can lie, `RAIL_TUNNEL_DEPTH + interior_height() + 1` under it.
+const _: () = assert!(MINECART_BORE.3 + MINECART_BORE.2 < crate::water_depth::BORE_ROOM);
+const _: () = assert!(CREATE_BORE.3 + CREATE_BORE.2 < crate::water_depth::BORE_ROOM);
 
 /// Deterministic spatial hash for tunnel wall/ceiling block variety.
 /// Returns CRACKED_STONE_BRICKS (~15%), MOSSY_STONE_BRICKS (~3%),
@@ -155,7 +186,9 @@ pub fn generate_railways(
         );
     } else {
         generate_at_grade_rail(editor, element, rail_joins, bridge_structures);
-        if catenary_wanted(element) {
+        // Create's track curves away from the cells the wire would follow, by up to a block, so
+        // the wire would hang beside it and the masts reach across the next track.
+        if catenary_wanted(element) && !crate::create_rails::enabled() {
             let points = build_smoothed_centerline(element);
             if points.len() >= 2 {
                 generate_catenary(editor, &points, road_mask, building_footprints, rail_mask);
@@ -337,10 +370,13 @@ fn generate_at_grade_rail(
         },
         RAIL_STEP_COST,
     );
-    // Create track climbs evenly, not a block a cell where a joint sits higher or lower.
-    let beds = match crate::create_rails::max_ramp_grade() {
-        Some(grade) => limit_grade(&beds, grade),
-        None => beds,
+    // Create track climbs evenly: the line's planned profile when there is one, the bed a block
+    // under the rail; otherwise at least no block a cell where a joint sits higher or lower.
+    let planned = crate::element_processing::rail_grade::of(element.id).filter(|g| g.len() == n);
+    let beds = match (planned, crate::create_rails::max_ramp_grade()) {
+        (Some(grade), _) => grade.iter().map(|y| y - 1).collect(),
+        (None, Some(grade)) => limit_grade(&beds, grade),
+        (None, None) => beds,
     };
     let shapes = rail_shapes(
         &cells,
@@ -855,8 +891,8 @@ pub fn add_tunnel_footprint(
             continue;
         }
         for (bx, bz) in build_smoothed_centerline(way) {
-            for dx in -WALL_RADIUS..=WALL_RADIUS {
-                for dz in -WALL_RADIUS..=WALL_RADIUS {
+            for dx in -wall_radius()..=wall_radius() {
+                for dz in -wall_radius()..=wall_radius() {
                     footprint.set(bx + dx, bz + dz);
                 }
             }
@@ -1265,7 +1301,7 @@ fn generate_rail_bridge(
         deck_cells.push(((bx, bz), i));
     }
 
-    if catenary_wanted(way) {
+    if catenary_wanted(way) && !crate::create_rails::enabled() {
         place_bridge_catenary(editor, points, ys, perps, sides);
     }
 
@@ -1801,7 +1837,7 @@ impl<'a> RailRun<'a> {
             &ends[first.0][usize::from(first.2)],
             &ends[last.0][usize::from(!last.2)],
         ];
-        let depth = RAIL_TUNNEL_FLOOR_DEPTH;
+        let depth = rail_tunnel_floor_depth();
         let lowest = crate::world_editor::min_y() + 1;
         let ground: Vec<i32> = path
             .iter()
@@ -1810,8 +1846,8 @@ impl<'a> RailRun<'a> {
         let low_ground: Vec<i32> = path
             .iter()
             .map(|&(x, z)| {
-                (-WALL_RADIUS..=WALL_RADIUS)
-                    .flat_map(|dx| (-WALL_RADIUS..=WALL_RADIUS).map(move |dz| (dx, dz)))
+                (-wall_radius()..=wall_radius())
+                    .flat_map(|dx| (-wall_radius()..=wall_radius()).map(move |dz| (dx, dz)))
                     .map(|(dx, dz)| editor.get_ground_level(x + dx, z + dz))
                     .min()
                     .unwrap_or(0)
@@ -1824,7 +1860,7 @@ impl<'a> RailRun<'a> {
             .zip(&ground)
             .map(|(&(x, z), &g)| {
                 editor
-                    .lowest_carved_bed(x, z, WALL_RADIUS)
+                    .lowest_carved_bed(x, z, wall_radius())
                     .filter(|&b| b < g)
             })
             .collect();
@@ -1892,11 +1928,22 @@ impl<'a> RailRun<'a> {
             }
         }
 
+        // For Create's track the line's even profile decides, the floor a block under the rail.
+        for piece in &self.pieces {
+            let way = self.ways[piece.0].id;
+            if let Some(grade) = crate::element_processing::rail_grade::of(way)
+                .filter(|g| g.len() == self.cells[piece.0].0.len())
+            {
+                for (j, y) in grade.iter().enumerate() {
+                    pins[self.at(piece, j)] = Some((y - 1).max(lowest));
+                }
+            }
+        }
         let bore = Bore::new(
             n,
             depth,
             RAIL_TUNNEL_GRADE,
-            1.0 / f64::from(TUNNEL_RAMP_RUN),
+            1.0 / f64::from(tunnel_ramp_run()),
             lowest,
         );
         // Never above the ground, nor under water above its cover.
@@ -1909,7 +1956,7 @@ impl<'a> RailRun<'a> {
         let fixed: Vec<Option<f64>> = pins.iter().map(|p| p.map(f64::from)).collect();
         let target = grade_line(&ceiling, &top, &fixed, portal, &bore);
         // Beside a track already planned in the same bore, it keeps to that track's levels.
-        let shared = beside.pins(path, &target, 2 * WALL_RADIUS, portal);
+        let shared = beside.pins(path, &target, 2 * wall_radius(), portal);
         let target = if shared.iter().any(Option::is_some) {
             let fixed: Vec<Option<f64>> =
                 fixed.iter().zip(&shared).map(|(p, s)| p.or(*s)).collect();
@@ -1936,7 +1983,7 @@ impl<'a> RailRun<'a> {
             RAIL_STEP_COST,
         );
         let bare: Vec<bool> = (0..n)
-            .map(|i| floors[i] + INTERIOR_HEIGHT + 1 >= low_ground[i])
+            .map(|i| floors[i] + interior_height() + 1 >= low_ground[i])
             .collect();
         let open = portal_cuttings(&bare, portal, CUTTING_GAP);
         let levels: Vec<f64> = floors.iter().map(|&f| f64::from(f)).collect();
@@ -2033,7 +2080,7 @@ fn generate_rail_tunnel_shell(
     );
     // The shell stops at a portal's face, or it fills the open track's first cell outside. The
     // face is square to the track a few cells in, so a diagonal one does not notch its walls.
-    let k = (2 * WALL_RADIUS as usize).min(n - 1);
+    let k = (2 * wall_radius() as usize).min(n - 1);
     let faces = [0, 1].map(|e| {
         let (at, inner) = if e == 0 {
             (cells[0], cells[k])
@@ -2048,7 +2095,7 @@ fn generate_rail_tunnel_shell(
 
     for (i, &(bx, bz)) in cells.iter().enumerate() {
         let floor_y = floors[i];
-        let ceil_y = floor_y + INTERIOR_HEIGHT + 1;
+        let ceil_y = floor_y + interior_height() + 1;
         // Lanterns are counted along the way, not the shared list, so they don't move with
         // how many tiles recorded the tunnel or in which order they merged.
         // A hall hollows, lights and walls the track itself: carving its bore too would eat
@@ -2067,9 +2114,9 @@ fn generate_rail_tunnel_shell(
         // Interior positions deliberately get non-AIR blocks too so that
         // the ground fill (skip_existing: true) leaves them alone.
         // Wall/ceiling blocks get random cracked/mossy variants for variety.
-        let near = faces_near(faces, i, n - 1, WALL_RADIUS);
-        for dx in -WALL_RADIUS..=WALL_RADIUS {
-            for dz in -WALL_RADIUS..=WALL_RADIUS {
+        let near = faces_near(faces, i, n - 1, wall_radius());
+        for dx in -wall_radius()..=wall_radius() {
+            for dz in -wall_radius()..=wall_radius() {
                 if beyond_portal(&near, bx + dx, bz + dz) {
                     continue;
                 }
@@ -2080,7 +2127,7 @@ fn generate_rail_tunnel_shell(
                 let cutting = bore.open[i] || (!bore.shut[i] && ceil_y >= top);
                 for y in floor_y..=ceil_y {
                     let is_wall_or_ceiling =
-                        dx.abs() == WALL_RADIUS || dz.abs() == WALL_RADIUS || y == ceil_y;
+                        dx.abs() == wall_radius() || dz.abs() == wall_radius() || y == ceil_y;
                     if cutting && is_wall_or_ceiling && y > floor_y && y >= top {
                         continue;
                     }
@@ -2195,15 +2242,15 @@ pub fn carve_rail_tunnel_interior(
         if !first && !lantern {
             continue;
         }
-        let ceil_y = floor_y + INTERIOR_HEIGHT + 1;
+        let ceil_y = floor_y + interior_height() + 1;
 
         if floor_y <= crate::world_editor::min_y() {
             continue;
         }
 
         if first {
-            for dx in -AIR_RADIUS..=AIR_RADIUS {
-                for dz in -AIR_RADIUS..=AIR_RADIUS {
+            for dx in -air_radius()..=air_radius() {
+                for dz in -air_radius()..=air_radius() {
                     for y in (floor_y + 1)..ceil_y {
                         // Skip the center rail block.
                         if dx == 0 && dz == 0 && y == floor_y + 1 {
@@ -2348,9 +2395,9 @@ mod tests {
         ];
         let mut lights = Vec::new();
         for &(bx, bz, floor_y, lantern) in points {
-            let ceil_y = floor_y + INTERIOR_HEIGHT + 1;
-            for dx in -AIR_RADIUS..=AIR_RADIUS {
-                for dz in -AIR_RADIUS..=AIR_RADIUS {
+            let ceil_y = floor_y + interior_height() + 1;
+            for dx in -air_radius()..=air_radius() {
+                for dz in -air_radius()..=air_radius() {
                     for y in (floor_y + 1)..ceil_y {
                         if !(dx == 0 && dz == 0 && y == floor_y + 1) {
                             editor.set_block_absolute(AIR, bx + dx, y, bz + dz, Some(wl), None);
@@ -2769,7 +2816,7 @@ mod tests {
 
         carve_rail_tunnel_interior(&mut editor, &rail_tunnel_points);
 
-        let floor_y = -RAIL_TUNNEL_DEPTH - INTERIOR_HEIGHT - 1;
+        let floor_y = -RAIL_TUNNEL_DEPTH - interior_height() - 1;
         assert!(
             editor.check_for_block_absolute(20, floor_y + 1, 50, Some(&[RAIL_EAST_WEST]), None,),
             "rail is preserved on the tunnel floor"
@@ -2868,7 +2915,7 @@ mod tests {
         let at = |x: i32| laid.iter().find(|l| l.0 == (x, 50)).unwrap().1;
         assert!(at(68) >= -1, "{} eight cells in", at(68));
         let deepest = laid.iter().map(|l| l.1).min().unwrap();
-        assert_eq!(deepest, -RAIL_TUNNEL_DEPTH - INTERIOR_HEIGHT);
+        assert_eq!(deepest, -RAIL_TUNNEL_DEPTH - interior_height());
     }
 
     /// Track along z = 50 from node `a` at `x0` to node `b` at `x1`.
@@ -2978,7 +3025,7 @@ mod tests {
         let ys = rail_ys(&editor, 0..=199);
         assert!(ys.iter().all(|&y| y == 1), "{ys:?}");
         assert!(
-            editor.check_for_block_absolute(100, INTERIOR_HEIGHT + 1, 50, Some(SHELL), None),
+            editor.check_for_block_absolute(100, interior_height() + 1, 50, Some(SHELL), None),
             "no roof under the top of the hill"
         );
     }
@@ -3045,14 +3092,20 @@ mod tests {
         assert!(ys[deepest..].windows(2).all(|w| w[1] >= w[0]), "{ys:?}");
         for x in 96..=104 {
             let floor = ys[(x - 20) as usize] - 1;
-            let roof = floor + INTERIOR_HEIGHT + 1;
+            let roof = floor + interior_height() + 1;
             assert!(roof >= -13, "the gully covers the roof at x={x}");
             assert!(
                 editor.check_for_block_absolute(x, roof, 50, Some(SHELL), None),
                 "roof open at x={x}"
             );
             assert!(
-                editor.check_for_block_absolute(x, floor + 2, 50 + WALL_RADIUS, Some(SHELL), None),
+                editor.check_for_block_absolute(
+                    x,
+                    floor + 2,
+                    50 + wall_radius(),
+                    Some(SHELL),
+                    None
+                ),
                 "wall open at x={x}"
             );
             assert!(
@@ -3076,7 +3129,7 @@ mod tests {
             lay_planned(&mut editor, &ways, None);
             let mid = 20 + (n - 1) / 2;
             let floor = rail_ys_at(&editor, mid..=mid, 50)[0] - 1;
-            let roof = floor + INTERIOR_HEIGHT + 1;
+            let roof = floor + interior_height() + 1;
             assert!(roof < 0, "n={n}: roof at {roof} is not under the ground");
             assert!(
                 editor.check_for_block_absolute(mid, roof, 50, Some(SHELL), None),
@@ -3114,7 +3167,7 @@ mod tests {
         // Back past the portal's plane, x < 20, the return leg is still walled in.
         for x in 8..=18 {
             let floor = rail_ys_at(&editor, x..=x, 80)[0] - 1;
-            for z in [80 - WALL_RADIUS, 80 + WALL_RADIUS] {
+            for z in [80 - wall_radius(), 80 + wall_radius()] {
                 assert!(
                     editor.check_for_block_absolute(x, floor + 2, z, Some(SHELL), None),
                     "no wall at ({x}, {z})"
@@ -3225,14 +3278,14 @@ mod tests {
                     .is_some_and(is_rail_block),
                 "no rail at x={x}"
             );
-            for y in floor + 2..floor + INTERIOR_HEIGHT + 1 {
+            for y in floor + 2..floor + interior_height() + 1 {
                 assert!(
                     !editor.block_exists_absolute(x, y, z),
                     "bore filled at ({x}, {y}, {z})"
                 );
             }
             // A neighbour a block higher carves this roof row; the roof is then one up.
-            let roof = (floor + INTERIOR_HEIGHT + 1..=floor + INTERIOR_HEIGHT + 2)
+            let roof = (floor + interior_height() + 1..=floor + interior_height() + 2)
                 .find(|&y| editor.block_exists_absolute(x, y, z));
             assert!(
                 roof.is_some_and(|y| editor.check_for_block_absolute(x, y, z, Some(SHELL), None)),
@@ -3245,7 +3298,7 @@ mod tests {
     /// between it and the surface at `level`.
     fn assert_river_bed_over_bore(editor: &WorldEditor, level: i32) {
         for x in 50..150 {
-            for z in 50 - WALL_RADIUS..=50 + WALL_RADIUS {
+            for z in 50 - wall_radius()..=50 + wall_radius() {
                 let bed = editor.carved_bed(x, z).expect("river");
                 assert!(
                     editor.block_exists_absolute(x, bed, z)
@@ -3321,7 +3374,7 @@ mod tests {
             "as deep as it goes"
         );
         // The river is carved down to the roof, with the bed on top of it.
-        let roof = mid.2 + INTERIOR_HEIGHT + 1;
+        let roof = mid.2 + interior_height() + 1;
         assert!(editor.check_for_block_absolute(100, level, 50, Some(&[WATER]), None));
         assert!(!editor.check_for_block_absolute(100, roof + 2, 50, Some(&[WATER]), None));
         assert!(editor.check_for_block_absolute(100, roof, 50, Some(SHELL), None));

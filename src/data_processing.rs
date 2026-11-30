@@ -1677,6 +1677,10 @@ pub fn generate_world_with_options(
     }
     let neighbours = buildings::Neighbours { heights, steps };
 
+    // For Create's track, one even height profile per line, before decks, beds or tunnels.
+    crate::element_processing::rail_grade::install(args.create_rails.then(|| {
+        crate::element_processing::rail_grade::plan(&elements, |x, z| editor.get_ground_level(x, z))
+    }));
     let bridge_outlines =
         crate::element_processing::bridge_styles::BridgeOutlineIndex::build(&elements);
     let bridge_structures = bridges::BridgeStructureMap::build(

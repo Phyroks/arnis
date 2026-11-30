@@ -32,6 +32,11 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the rails this run are laid for Create to lay its own track along.
+pub fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The steepest ramp rails may take this run, when it is less than a block a block.
 pub fn max_ramp_grade() -> Option<f64> {
     ENABLED
@@ -41,8 +46,11 @@ pub fn max_ramp_grade() -> Option<f64> {
 
 const FORMAT: &str = "arnis-create-rails";
 const VERSION: u32 = 1;
-/// How far, in blocks, the written polyline may stray from the laid rail blocks.
-const SIMPLIFY_TOLERANCE: f64 = 1.0;
+/// How far, in blocks, the written polyline may stray sideways from the laid rail blocks.
+const SIMPLIFY_TOLERANCE: f64 = 1.5;
+/// How much more a block of height counts than one sideways while simplifying: the track is
+/// laid at the polyline's height, so a block off there puts it into the ballast.
+const HEIGHT_WEIGHT: f64 = 8.0;
 
 /// What the export needs of the elements, taken before they are dropped.
 pub struct Plan {
@@ -314,7 +322,7 @@ fn simplify(points: &[[i32; 3]]) -> Vec<[i32; 3]> {
 }
 
 fn distance_to_segment(p: [i32; 3], a: [i32; 3], b: [i32; 3]) -> f64 {
-    let f = |v: [i32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+    let f = |v: [i32; 3]| [v[0] as f64, v[1] as f64 * HEIGHT_WEIGHT, v[2] as f64];
     let (p, a, b) = (f(p), f(a), f(b));
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];

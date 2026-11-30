@@ -7,7 +7,7 @@ use crate::coordinate_system::cartesian::XZBBox;
 use crate::element_processing::bridges::{BridgeStructureMap, RailDeck};
 use crate::element_processing::rail_track::{straight_cells, track_cells, RailJoins, TrackLevel};
 use crate::element_processing::railways::{
-    renders_as_rail_bridge, track_level, RAIL_TUNNEL_FLOOR_DEPTH,
+    rail_tunnel_floor_depth, renders_as_rail_bridge, track_level,
 };
 use crate::element_processing::structure_kit::{concrete_for_colour, mix, with_props};
 use crate::floodfill_cache::CoordinateBitmap;
@@ -1376,7 +1376,7 @@ impl StationIndex {
                 let surface = editor
                     .lowest_carved_bed(x, z, 2)
                     .map_or(ground, |b| b.min(ground));
-                let deep = (surface - RAIL_TUNNEL_FLOOR_DEPTH).max(lowest);
+                let deep = (surface - rail_tunnel_floor_depth()).max(lowest);
                 let reach = floor + climbs / 2;
                 if reach < deep {
                     let j = self.joints.entry((x, z)).or_insert(reach);

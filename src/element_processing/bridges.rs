@@ -1493,6 +1493,12 @@ impl BridgeStructureMap {
             for (y, &(x, z)) in ys.iter_mut().zip(&path) {
                 *y = (*y).max(editor.get_ground_level(x, z));
             }
+            // For Create's track the line's even profile decides, the rail a block over the deck.
+            if let Some(grade) =
+                crate::element_processing::rail_grade::of(way.id).filter(|g| g.len() == ys.len())
+            {
+                ys = grade.iter().map(|y| y - 1).collect();
+            }
             rail_decks.insert(way.id, RailDeck::Carried(ys));
         }
 
@@ -1593,21 +1599,27 @@ impl BridgeStructureMap {
                 };
                 let start_internal = internal(0);
                 let end_internal = internal(way.nodes.len() - 1);
+                // For Create's track the line's even profile decides, the rail a block over the deck.
+                let planned = crate::element_processing::rail_grade::of(way.id)
+                    .filter(|g| g.len() == cells.len())
+                    .map(|g| g.iter().map(|y| y - 1).collect::<Vec<i32>>());
                 rail_decks.insert(
                     way.id,
                     RailDeck::Own(OwnRailDeck {
-                        ys: railways::fit_rail_deck(
-                            &cells,
-                            &terrain,
-                            railways::rail_bridge_profile(
+                        ys: planned.unwrap_or_else(|| {
+                            railways::fit_rail_deck(
+                                &cells,
                                 &terrain,
-                                level,
-                                start_internal,
-                                end_internal,
-                                crate::create_rails::max_ramp_grade(),
-                            ),
-                            [start_internal, end_internal],
-                        ),
+                                railways::rail_bridge_profile(
+                                    &terrain,
+                                    level,
+                                    start_internal,
+                                    end_internal,
+                                    crate::create_rails::max_ramp_grade(),
+                                ),
+                                [start_internal, end_internal],
+                            )
+                        }),
                         start_is_boundary: !start_internal,
                         end_is_boundary: !end_internal,
                     }),
