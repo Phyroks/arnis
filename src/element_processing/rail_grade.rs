@@ -12,9 +12,11 @@
 //! the tracks of a double-track line or a viaduct lie level with each other.
 //!
 //! Stations and yards, where three or more tracks run side by side, are worked out first and
-//! each gets one plane: level across its tracks, rising along them as its ground does. Their
-//! tracks keep to it wherever they can still ramp at their own grade to a switch, a bridge or a
-//! tunnel that lies otherwise, so neighbouring tracks step up or down together, not one by one.
+//! each lies level at one whole block, stretches close together at about the same height as one
+//! (either side of a throat). Their tracks keep to it wherever they can still ramp at their own
+//! grade to a switch, a level crossing, a bridge or a tunnel that lies otherwise, so neighbouring
+//! tracks never step against each other. Where two such heights leave too little room between
+//! them, the line climbs between them evenly, steeper than its grade, rather than in a jump.
 
 use crate::element_processing::rail_track::track_cells;
 use crate::element_processing::rail_track::TrackLevel;
@@ -247,12 +249,16 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
         let mut pins: Vec<Option<f64>> = vec![None; n];
         for &(w, _) in &line {
             for (node, &c) in ways[w].way.nodes.iter().zip(&ways[w].node_cells) {
+                let i = index[&(w, c)];
                 if let Some(&h) = node_heights.get(&node.id) {
-                    pins[index[&(w, c)]] = Some(h);
+                    pins[i] = Some(h);
+                } else if node.tags.get("railway").map(String::as_str) == Some("level_crossing") {
+                    // A level crossing lies at the road's height, on the ground.
+                    pins[i] = Some(groundh[i] + 1.0);
                 }
             }
         }
-        // In a station or yard every track keeps to the yard's one plane, but for the ramp down
+        // In a station or yard every track keeps to the yard's height, but for the ramp down
         // into a tunnel the line leaves it.
         let mut to_structure = vec![usize::MAX; n];
         for order in [(0..n).collect::<Vec<_>>(), (0..n).rev().collect::<Vec<_>>()] {
@@ -333,23 +339,40 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 }
             })
             .collect();
-        let mut in_yard = target.clone();
-        for (i, p) in pins.iter().enumerate() {
-            if let Some(p) = p {
-                in_yard[i] = *p;
-            }
-        }
-        // Where the yard's plane still leaves no room for a ramp, so the line would jump, it is
-        // planned as if there were no yard.
+        // Where yards at different heights, or a yard and a switch, still leave no room for a
+        // ramp, so the line would jump, it leaves the yards around the jump for one; failing
+        // that it is planned as if there were no yard.
         let profile = {
-            let jumps = |p: &[f64]| {
-                p.windows(2)
-                    .filter(|w| (w[1] - w[0]).abs() > YARD_JUMP)
-                    .count()
+            let jumps = |p: &[f64]| -> Vec<usize> {
+                (1..p.len())
+                    .filter(|&k| (p[k] - p[k - 1]).abs() > YARD_JUMP)
+                    .collect()
             };
-            let planned = profile(&in_yard, &pins, window, grade, &lower);
+            let mut planned = Vec::new();
+            for _ in 0..YARD_REPAIRS {
+                let mut in_yard = target.clone();
+                for (i, p) in pins.iter().enumerate() {
+                    if let Some(p) = p {
+                        in_yard[i] = *p;
+                    }
+                }
+                planned = profile(&in_yard, &pins, window, grade, &lower);
+                let at = jumps(&planned);
+                if at.is_empty() {
+                    break;
+                }
+                for k in at {
+                    let rise = (planned[k] - planned[k - 1]).abs();
+                    let reach = (rise / grade).ceil() as usize + 2;
+                    for i in k.saturating_sub(reach)..(k + reach).min(n) {
+                        if joint_pins[i].is_none() {
+                            pins[i] = None;
+                        }
+                    }
+                }
+            }
             let free = profile(&target, &joint_pins, window, grade, &lower);
-            if jumps(&planned) > jumps(&free) {
+            if jumps(&planned).len() > jumps(&free).len() {
                 free
             } else {
                 planned
@@ -404,18 +427,22 @@ const YARD_NEAR: i32 = 8;
 const YARD_APART: i32 = 3;
 /// Tracks side by side, the one itself counted, that make a station or a yard.
 const YARD_TRACKS: usize = 3;
+/// About how far apart two stretches of yard lie and are still one station (the coarse grid
+/// they are matched on), in blocks.
+const YARD_LINK: i32 = 32;
+/// Most two stretches of yard of one station lie apart in height, in blocks.
+const YARD_MERGE: f64 = 2.0;
 /// Fewest track cells a yard has; fewer are a crossover or a short siding.
 const YARD_CELLS: usize = 600;
 /// Cells before a tunnel a track leaves its yard's plane to ramp down.
 const YARD_RAMP: usize = 48;
-/// Most a line planned to a yard's plane may change height from one cell to the next.
+/// Most a line planned to a yard's height may change height from one cell to the next.
 const YARD_JUMP: f64 = 0.5;
-/// Steepest a yard rises along its length.
-const YARD_GRADE: f64 = 0.02;
+/// Times a line leaves the yards around its jumps and is planned again.
+const YARD_REPAIRS: usize = 6;
 
 /// The planned height of every track cell in a station or a yard: where tracks lie side by side
-/// they keep to one plane, level across the tracks and rising evenly along them as the ground
-/// does, so neighbouring tracks lie level with each other and step up or down together.
+/// they lie level at one height, so neighbouring tracks never step against each other.
 fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i32, i32), f64> {
     let bucket = |x: i32, z: i32| (x.div_euclid(YARD_NEAR), z.div_euclid(YARD_NEAR));
     let on_ground = |t: &TrackWay| t.structure == Structure::Ground;
@@ -470,12 +497,12 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
         }
     }
 
-    // Each yard, cells within reach of each other, gets its plane.
+    // Stretches of yard: cells within reach of each other.
     let mut by_bucket: FnvHashMap<(i32, i32), Vec<(i32, i32)>> = FnvHashMap::default();
     for &c in &yard {
         by_bucket.entry(bucket(c.0, c.1)).or_default().push(c);
     }
-    let mut heights = FnvHashMap::default();
+    let mut stretches: Vec<Vec<(i32, i32)>> = Vec::new();
     let mut seen: fnv::FnvHashSet<(i32, i32)> = fnv::FnvHashSet::default();
     let mut starts: Vec<(i32, i32)> = yard.iter().copied().collect();
     starts.sort_unstable();
@@ -500,41 +527,75 @@ fn yards(ways: &[TrackWay], ground: &impl Fn(i32, i32) -> i32) -> FnvHashMap<(i3
                 }
             }
         }
-        if cells.len() < YARD_CELLS {
-            continue;
+        if cells.len() >= YARD_CELLS {
+            stretches.push(cells);
         }
-        // Its length runs along the main axis of its cells.
-        let n = cells.len() as f64;
-        let (mx, mz) = cells.iter().fold((0.0, 0.0), |(a, b), c| {
-            (a + c.0 as f64 / n, b + c.1 as f64 / n)
-        });
-        let (mut sxx, mut szz, mut sxz) = (0.0, 0.0, 0.0);
-        for c in &cells {
-            let (dx, dz) = (c.0 as f64 - mx, c.1 as f64 - mz);
-            sxx += dx * dx;
-            szz += dz * dz;
-            sxz += dx * dz;
+    }
+
+    // Stretches close to each other at about the same height are one station, as either side of
+    // its throat: one height for all of them, so no step is left where they meet.
+    let mut sums: Vec<(f64, f64)> = stretches
+        .iter()
+        .map(|cells| {
+            let sum = cells
+                .iter()
+                .map(|c| ground(c.0, c.1) as f64 + 1.0)
+                .sum::<f64>();
+            (sum, cells.len() as f64)
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..stretches.len()).collect();
+    fn root(parent: &mut [usize], mut k: usize) -> usize {
+        while parent[k] != k {
+            parent[k] = parent[parent[k]];
+            k = parent[k];
         }
-        let angle = 0.5 * (2.0 * sxz).atan2(sxx - szz);
-        let along =
-            |c: (i32, i32)| (c.0 as f64 - mx) * angle.cos() + (c.1 as f64 - mz) * angle.sin();
-        let ys: Vec<f64> = cells
-            .iter()
-            .map(|c| ground(c.0, c.1) as f64 + 1.0)
-            .collect();
-        let m = ys.len() as f64;
-        let mean = ys.iter().sum::<f64>() / m;
-        let middle = cells.iter().map(|&c| along(c)).sum::<f64>() / m;
-        let (mut sty, mut stt) = (0.0, 0.0);
-        for (c, y) in cells.iter().zip(&ys) {
-            let t = along(*c) - middle;
-            sty += t * (y - mean);
-            stt += t * t;
+        k
+    }
+    let mut coarse: FnvHashMap<(i32, i32), Vec<usize>> = FnvHashMap::default();
+    for (k, cells) in stretches.iter().enumerate() {
+        for c in cells {
+            let near = coarse
+                .entry((c.0.div_euclid(YARD_LINK), c.1.div_euclid(YARD_LINK)))
+                .or_default();
+            if near.last() != Some(&k) && !near.contains(&k) {
+                near.push(k);
+            }
         }
-        let slope = (sty / stt.max(1e-9)).clamp(-YARD_GRADE, YARD_GRADE);
-        let plane = |c: (i32, i32)| mean + slope * (along(c) - middle);
-        for &c in &cells {
-            heights.insert(c, plane(c));
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (&(bx, bz), here) in &coarse {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                for &b in coarse.get(&(bx + dx, bz + dz)).into_iter().flatten() {
+                    for &a in here {
+                        if a < b {
+                            pairs.push((a, b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    for (a, b) in pairs {
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        let mean = |k: usize| sums[k].0 / sums[k].1;
+        if ra != rb && (mean(ra) - mean(rb)).abs() <= YARD_MERGE {
+            parent[rb] = ra;
+            sums[ra] = (sums[ra].0 + sums[rb].0, sums[ra].1 + sums[rb].1);
+        }
+    }
+
+    // Each station lies level at a whole block: a height between two would round up on one
+    // track and down on the next.
+    let mut heights = FnvHashMap::default();
+    for (k, cells) in stretches.iter().enumerate() {
+        let r = root(&mut parent, k);
+        let level = (sums[r].0 / sums[r].1).round();
+        for &c in cells {
+            heights.insert(c, level);
         }
     }
     heights
@@ -622,6 +683,36 @@ pub(crate) fn profile(
             z[i] += corrections[i];
         }
     }
+    // The grade into each cell: between two pins too far apart in height for it, as steep as it
+    // takes to climb evenly from one to the other rather than in a jump at either.
+    let mut rise = vec![grade; n];
+    for pair in pinned.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let needed = (pins[b].unwrap() - pins[a].unwrap()).abs() / (b - a) as f64;
+        for r in &mut rise[a + 1..=b] {
+            *r = r.max(needed);
+        }
+    }
+    // Within reach of every pin at the grade, so the passes below can hold it between them: far
+    // from that, as the average can lie next to a pin, they would leave a jump there.
+    let mut hi = vec![f64::INFINITY; n];
+    let mut lo = vec![f64::NEG_INFINITY; n];
+    for i in 0..n {
+        if let Some(p) = pins[i] {
+            (hi[i], lo[i]) = (p, p);
+        } else if i > 0 {
+            (hi[i], lo[i]) = (hi[i - 1] + rise[i], lo[i - 1] - rise[i]);
+        }
+    }
+    for i in (0..last).rev() {
+        if pins[i].is_none() {
+            hi[i] = hi[i].min(hi[i + 1] + rise[i + 1]);
+            lo[i] = lo[i].max(lo[i + 1] - rise[i + 1]);
+        }
+    }
+    for i in 0..n {
+        z[i] = z[i].clamp(lo[i].min(hi[i]), hi[i].max(lo[i]));
+    }
     for _ in 0..4 {
         for i in 0..n {
             if let Some(p) = pins[i] {
@@ -632,12 +723,12 @@ pub(crate) fn profile(
         }
         for i in 1..n {
             if pins[i].is_none() {
-                z[i] = z[i].clamp(z[i - 1] - grade, z[i - 1] + grade);
+                z[i] = z[i].clamp(z[i - 1] - rise[i], z[i - 1] + rise[i]);
             }
         }
         for i in (0..last).rev() {
             if pins[i].is_none() {
-                z[i] = z[i].clamp(z[i + 1] - grade, z[i + 1] + grade);
+                z[i] = z[i].clamp(z[i + 1] - rise[i + 1], z[i + 1] + rise[i + 1]);
             }
         }
     }
@@ -733,6 +824,20 @@ mod tests {
                 ys[1][i],
                 ys[2][i]
             );
+        }
+    }
+
+    #[test]
+    fn pins_too_far_apart_in_height_are_climbed_evenly_not_jumped() {
+        // Seven blocks over 100 cells is more than the grade allows.
+        let mut pins = vec![None; 300];
+        pins[50] = Some(64.0);
+        pins[150] = Some(57.0);
+        let target = vec![60.0; 300];
+        let z = profile(&target, &pins, 40, 0.02, &vec![f64::NEG_INFINITY; 300]);
+        assert_eq!((z[50], z[150]), (64.0, 57.0));
+        for w in z.windows(2) {
+            assert!((w[1] - w[0]).abs() <= 0.07 + 1e-9, "{} to {}", w[0], w[1]);
         }
     }
 
