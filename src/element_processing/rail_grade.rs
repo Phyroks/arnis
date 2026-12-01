@@ -290,7 +290,7 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                             }
                         } else if over(o, t) && theirs - mine < CROSSING_CLEARANCE && moves {
                             entry.1 = entry.1.min(theirs - CROSSING_CLEARANCE);
-                        } else if (storeys_apart(t, o) || t.structure == Structure::Bridge)
+                        } else if (storeys_apart(t, o) || t.structure != Structure::Ground)
                             && over(t, o)
                             && mine - theirs < CROSSING_CLEARANCE
                             && moves
