@@ -482,6 +482,8 @@ struct TrackCell {
     tunnel: bool,
     /// The deck a bridge's track lies on here.
     deck: Option<i32>,
+    /// Open track mapped on a layer under the street, in a cutting.
+    sunken: bool,
     /// The height its rail is planned at for Create's track (`--create-rails`), if it is.
     planned: Option<i32>,
     /// Which way the track runs here, as a unit vector.
@@ -1146,6 +1148,12 @@ impl StationIndex {
                     x,
                     z,
                     tunnel: level == TrackLevel::Tunnel,
+                    sunken: level != TrackLevel::Tunnel
+                        && way
+                            .tags
+                            .get("layer")
+                            .and_then(|l| l.parse::<i32>().ok())
+                            .is_some_and(|l| l < 0),
                     deck,
                     planned: planned.as_ref().map(|ys| ys[i]),
                     dir: (dx / len, dz / len),
@@ -1221,7 +1229,11 @@ impl StationIndex {
             .map(|(p, adj)| {
                 let tunnels = adj.iter().filter(|t| t.tunnel).count();
                 if p.underground {
-                    !p.level_only || tunnels > 0 || adj.is_empty()
+                    // Along open track mapped as low as it, as at a terminus in a cutting, it is
+                    // a platform in the open; else it is in a hall, or serves none here.
+                    let sunken = adj.iter().filter(|t| t.sunken).count();
+                    let open = !adj.is_empty() && tunnels * 4 < adj.len() && sunken * 2 > adj.len();
+                    !open && (!p.level_only || tunnels > 0 || adj.is_empty())
                 } else if p.low || p.surface {
                     false
                 } else {
@@ -4369,6 +4381,28 @@ mod tests {
             &xzbbox,
         );
         assert!(index.surface.is_empty());
+    }
+
+    #[test]
+    fn a_platform_mapped_as_low_as_its_open_track_is_laid_in_the_open() {
+        // A terminus in a cutting: its tracks and platforms mapped a layer under the street.
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 200, 100).unwrap();
+        let index = lay_out(
+            &[
+                way(
+                    1,
+                    &[(10, 50), (190, 50)],
+                    &[("railway", "rail"), ("layer", "-1")],
+                ),
+                way(
+                    2,
+                    &rect(60, 52, 120, 57),
+                    &[("railway", "platform"), ("layer", "-1")],
+                ),
+            ],
+            &xzbbox,
+        );
+        assert_eq!((index.surface.len(), index.halls.len()), (1, 0));
     }
 
     #[test]
