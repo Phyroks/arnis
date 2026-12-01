@@ -59,8 +59,8 @@ pub fn of(way: u64) -> Option<Vec<i32>> {
 /// Least clearance of a bridge deck over the ground under it.
 const BRIDGE_CLEARANCE: f64 = 2.0;
 /// Least height of one track's rails over another's where they cross on different levels: a
-/// train, with the upper track's bed and deck above it.
-const CROSSING_CLEARANCE: f64 = 6.0;
+/// train, with the upper track's bed and deck above it and a block to spare for ramps.
+const CROSSING_CLEARANCE: f64 = 7.0;
 /// Steepest a line ramps to pass under another track: Create's steepest track, 1 in 8.
 const STEEPEST_RAMP: f64 = 0.125;
 /// Cells either way of a near meeting of two tracks whose stretches tell a crossing.
