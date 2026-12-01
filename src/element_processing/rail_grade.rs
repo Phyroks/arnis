@@ -547,7 +547,19 @@ fn plan_lines(
                 }
             })
             .collect();
-        let upper = crossing_hi;
+        let mut lower = lower;
+        let mut upper = crossing_hi;
+        // Where it runs right beside a track planned before, as into a switch, the beds overlap:
+        // it lies level with that one there.
+        for (i, &((x, z), structure, layer)) in cells.iter().enumerate() {
+            if structure != Structure::Ground || joint_pins[i].is_some() {
+                continue;
+            }
+            if let Some(y) = touching(&assigned, x, z, layer) {
+                lower[i] = lower[i].max(y - TOUCH_SLACK);
+                upper[i] = upper[i].min(y + TOUCH_SLACK);
+            }
+        }
         // Where yards at different heights, or a yard and a switch, still leave no room for a
         // ramp, so the line would jump, it leaves the yards around the jump for one; failing
         // that it is planned as if there were no yard.
@@ -609,6 +621,23 @@ fn plan_lines(
 }
 
 /// The height of a line already done beside (x, z), of the same structure on the same layer.
+/// How far a track may lie from the height of one its bed overlaps.
+const TOUCH_SLACK: f64 = 0.5;
+
+/// The height of a ground track planned before whose cell touches (x, z), on that layer.
+fn touching(
+    assigned: &FnvHashMap<(i32, i32), (f64, Structure, i32)>,
+    x: i32,
+    z: i32,
+    layer: i32,
+) -> Option<f64> {
+    (-1..=1)
+        .flat_map(|dx| (-1..=1).map(move |dz| (dx, dz)))
+        .filter_map(|(dx, dz)| assigned.get(&(x + dx, z + dz)))
+        .find(|&&(_, s, l)| s == Structure::Ground && l == layer)
+        .map(|&(y, _, _)| y)
+}
+
 fn beside(
     assigned: &FnvHashMap<(i32, i32), (f64, Structure, i32)>,
     x: i32,
