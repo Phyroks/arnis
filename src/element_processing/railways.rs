@@ -389,6 +389,9 @@ fn generate_at_grade_rail(
         beyond(&ends[1], beds[n - 1], bridge_structures),
     );
 
+    if has_plan {
+        lay_earthworks(editor, &cells, &beds, &held, &ground);
+    }
     for (i, &(x, z)) in cells.iter().enumerate() {
         let bed = beds[i];
         let lays = lays_cell(&ends, n, i);
@@ -427,6 +430,75 @@ fn generate_at_grade_rail(
             editor.set_block_absolute(shapes[i], x, bed + 1, z, Some(RAIL_CLEARS), None);
         }
         editor.register_rail(element.id, x, z, bed + 1);
+    }
+}
+
+/// Least height of fill under a planned track, or depth of cut, that gets an embankment's or a
+/// cutting's slopes; less is the bed's own.
+const EARTHWORK_LEAST: i32 = 2;
+/// Farthest from a track's middle its embankment or cutting reaches, in blocks.
+const EARTHWORK_REACH: i32 = 16;
+
+/// The embankment a planned track runs on above its ground, or the cutting below it: the bed's
+/// level out across the ballast of every track beside it, then down (or up) a block per block
+/// to the ground, registered as the ground's height there. The ground pass builds it with the
+/// land's own cover, grass on a slope, instead of a wall of fill straight down from the bed.
+/// Cells another road or track has set keep their height.
+fn lay_earthworks(
+    editor: &mut WorldEditor,
+    cells: &[(i32, i32)],
+    beds: &[i32],
+    held: &[Held],
+    ground: &[i32],
+) {
+    let n = cells.len();
+    for i in 0..n {
+        if !matches!(held[i], Held::Free) {
+            continue;
+        }
+        let (x, z) = cells[i];
+        let bed = beds[i];
+        let fill = bed - ground[i];
+        if fill.abs() < EARTHWORK_LEAST {
+            continue;
+        }
+        let (a, b) = (cells[i.saturating_sub(2)], cells[(i + 2).min(n - 1)]);
+        let (dx, dz) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+        let len = dx.hypot(dz);
+        if len < 1e-9 {
+            continue;
+        }
+        let (px, pz) = (-dz / len, dx / len);
+        for side in [-1.0, 1.0] {
+            let mut last = (x, z);
+            let mut slope = 0;
+            for d in 1..=EARTHWORK_REACH {
+                let cell = (
+                    (x as f64 + 0.5 + px * side * d as f64).floor() as i32,
+                    (z as f64 + 0.5 + pz * side * d as f64).floor() as i32,
+                );
+                if cell == last {
+                    continue;
+                }
+                last = cell;
+                // Across the ballast of this track and any beside it the bed's level holds.
+                if !editor.on_rail_bed(cell.0, cell.1) {
+                    slope += 1;
+                }
+                if editor.surface_override(cell.0, cell.1).is_some() {
+                    if slope == 0 {
+                        continue;
+                    }
+                    break;
+                }
+                let y = if fill > 0 { bed - slope } else { bed + slope };
+                let here = editor.get_ground_level(cell.0, cell.1);
+                if (fill > 0 && y <= here) || (fill < 0 && y >= here) {
+                    break;
+                }
+                editor.register_road_surface_y(cell.0, cell.1, y);
+            }
+        }
     }
 }
 
