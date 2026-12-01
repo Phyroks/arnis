@@ -1483,7 +1483,17 @@ impl StationIndex {
             mean_y,
             slope,
         };
-        let level_at = |x: i32, z: i32| fit.at(x, z);
+        // Along planned rails each cell keeps to the rail nearest it: a fit, flat or sloped,
+        // leaves the platform a block over or under rails that ramp along it.
+        let level_at = |x: i32, z: i32| {
+            if !follows_plan {
+                return fit.at(x, z);
+            }
+            planned
+                .iter()
+                .min_by_key(|&&(px, pz, _)| (px - x).pow(2) + (pz - z).pow(2))
+                .map_or_else(|| fit.at(x, z), |p| p.2)
+        };
 
         // The tracks lie level with the platform, their ballast under the rail.
         let mut beds: Vec<(i32, i32, i32)> = Vec::new();
