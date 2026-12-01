@@ -1,0 +1,184 @@
+//! Finds the course of a line between two stations: the cheapest way over the terrain that a
+//! train can take, leaving and arriving along the stations' tracks and never turning tighter
+//! than its curve radius allows.
+
+use crate::geom::V2;
+use crate::survey::Survey;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// The sixteen headings a line may take between lattice points, clockwise from east.
+pub const DIRS: [(i32, i32); 16] = [
+    (1, 0),
+    (2, 1),
+    (1, 1),
+    (1, 2),
+    (0, 1),
+    (-1, 2),
+    (-1, 1),
+    (-2, 1),
+    (-1, 0),
+    (-2, -1),
+    (-1, -1),
+    (-1, -2),
+    (0, -1),
+    (1, -2),
+    (1, -1),
+    (2, -1),
+];
+
+/// The heading index of an axis direction.
+pub fn heading(dir: V2) -> usize {
+    (0..16)
+        .max_by(|&a, &b| {
+            let d = |h: usize| V2::new(DIRS[h].0 as f64, DIRS[h].1 as f64).norm().dot(dir);
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap()
+}
+
+pub struct Cfg {
+    /// Blocks between lattice points; stations stand on the lattice.
+    pub cell: i32,
+    /// Lattice steps a line runs straight before it may turn again: sets the curve radius.
+    pub min_run: u32,
+    /// The gradient the line is built for.
+    pub grade: f64,
+    /// How much dearer than level ground the steepest ground is: there the line tunnels or
+    /// bridges, and a low cap lets it do so rather than go around.
+    pub structure_cost: f64,
+    /// How much dearer a block over water is.
+    pub water_cost: f64,
+}
+
+/// Lattice points from `from` to `to`, leaving along heading `h0` and arriving along `h1`.
+/// `blocked` keeps the line out of places, other stations above all.
+pub fn route(
+    s: &Survey,
+    from: (i32, i32),
+    h0: usize,
+    to: (i32, i32),
+    h1: usize,
+    c: &Cfg,
+    blocked: &dyn Fn(f64, f64) -> bool,
+) -> Option<Vec<V2>> {
+    let cell = c.cell;
+    let ox = s.min_x.div_euclid(cell) * cell + cell;
+    let oz = s.min_z.div_euclid(cell) * cell + cell;
+    let nx = ((s.max_x() - ox) / cell) as i64;
+    let nz = ((s.max_z() - oz) / cell) as i64;
+    if nx < 2 || nz < 2 {
+        return None;
+    }
+    let runs = c.min_run as i64 + 1;
+    let lattice = |x: i32, z: i32| -> Option<(i64, i64)> {
+        let (ix, iz) = (((x - ox) / cell) as i64, ((z - oz) / cell) as i64);
+        ((x - ox) % cell == 0 && (z - oz) % cell == 0 && ix >= 0 && iz >= 0 && ix < nx && iz < nz)
+            .then_some((ix, iz))
+    };
+    let (sx, sz) = lattice(from.0, from.1)?;
+    let (gx, gz) = lattice(to.0, to.1)?;
+    let world = |ix: i64, iz: i64| V2::new((ox as i64 + ix * cell as i64) as f64, (oz as i64 + iz * cell as i64) as f64);
+
+    // The ground as a line sees it: evened over its own width of cut and fill.
+    let mut smooth = vec![0f32; (nx * nz) as usize];
+    for iz in 0..nz {
+        for ix in 0..nx {
+            let p = world(ix, iz);
+            let mut sum = 0.0;
+            for dz in [-1.0, 0.0, 1.0] {
+                for dx in [-1.0, 0.0, 1.0] {
+                    sum += s.ground(p.x + dx * cell as f64, p.z + dz * cell as f64);
+                }
+            }
+            smooth[(iz * nx + ix) as usize] = (sum / 9.0) as f32;
+        }
+    }
+
+    let index = |ix: i64, iz: i64, h: usize, run: i64| (((iz * nx + ix) * 16 + h as i64) * runs + run) as usize;
+    let states = (nx * nz * 16 * runs) as usize;
+    let mut best = vec![f32::INFINITY; states];
+    let mut prev = vec![u32::MAX; states];
+    let mut heap = BinaryHeap::new();
+    let estimate = |ix: i64, iz: i64| (((ix - gx).pow(2) + (iz - gz).pow(2)) as f32).sqrt() * cell as f32;
+    let start = index(sx, sz, h0, 0);
+    best[start] = 0.0;
+    heap.push((Reverse((estimate(sx, sz) * 8.0) as u64), start as u32));
+    let mut goal = None;
+
+    while let Some((_, state)) = heap.pop() {
+        let state = state as usize;
+        let run = state as i64 % runs;
+        let h = (state as i64 / runs % 16) as usize;
+        let at = state as i64 / runs / 16;
+        let (ix, iz) = (at % nx, at / nx);
+        if ix == gx && iz == gz && h == h1 && run == runs - 1 {
+            goal = Some(state);
+            break;
+        }
+        let here = best[state];
+        for turn in [-1i64, 0, 1] {
+            if turn != 0 && run < runs - 1 {
+                continue;
+            }
+            let nh = ((h as i64 + turn).rem_euclid(16)) as usize;
+            let (dx, dz) = (DIRS[nh].0 as i64, DIRS[nh].1 as i64);
+            let (jx, jz) = (ix + dx, iz + dz);
+            if jx < 0 || jz < 0 || jx >= nx || jz >= nz {
+                continue;
+            }
+            let (a, b) = (world(ix, iz), world(jx, jz));
+            let mid = a.add(b).scale(0.5);
+            if blocked(b.x, b.z) || blocked(mid.x, mid.z) {
+                continue;
+            }
+            let steps = if dx.abs() + dz.abs() == 3 { 2 } else { 1 };
+            let len = b.sub(a).len();
+            let rise = (smooth[(jz * nx + jx) as usize] - smooth[(iz * nx + ix) as usize]).abs() as f64;
+            let over = ((rise / len - c.grade) / c.grade).max(0.0);
+            let wet = s.water(b.x, b.z) || s.water(mid.x, mid.z);
+            let mut cost = len * (1.0 + (1.5 * over).min(c.structure_cost) + if wet { c.water_cost } else { 0.0 });
+            if turn != 0 {
+                cost += 0.3 * cell as f64;
+            }
+            let nrun = if turn != 0 { steps.min(runs - 1) } else { (run + steps).min(runs - 1) };
+            let next = index(jx, jz, nh, nrun);
+            let total = here + cost as f32;
+            if total < best[next] {
+                best[next] = total;
+                prev[next] = state as u32;
+                heap.push((Reverse(((total + estimate(jx, jz)) * 8.0) as u64), next as u32));
+            }
+        }
+    }
+
+    let mut state = goal?;
+    let mut out = Vec::new();
+    loop {
+        let at = state as i64 / runs / 16;
+        out.push(world(at % nx, at / nx));
+        if prev[state] == u32::MAX {
+            break;
+        }
+        state = prev[state] as usize;
+    }
+    out.reverse();
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_leaves_and_arrives_along_the_station_tracks() {
+        let s = Survey::synthetic(4096, 8);
+        let cfg = Cfg { cell: 16, min_run: 3, grade: 0.03, structure_cost: 4.0, water_cost: 3.0 };
+        let path = route(&s, (-800, -640), 0, (800, 320), 0, &cfg, &|_, _| false).expect("a way");
+        assert_eq!(path[0], V2::new(-800.0, -640.0));
+        assert_eq!(*path.last().unwrap(), V2::new(800.0, 320.0));
+        // Straight east out of the first station and into the second.
+        assert_eq!(path[1].z, path[0].z);
+        assert_eq!(path[path.len() - 2].z, path[path.len() - 1].z);
+    }
+}

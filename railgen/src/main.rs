@@ -1,0 +1,96 @@
+//! railgen: plans a railway network on terrain surveyed in the game and writes what Create
+//! Optimized Rails needs to build it.
+//!
+//! In the game: `/cor survey` writes `rail_survey.json` into the world folder. Then
+//! `railgen <world folder>` writes `rail_works.json` (earthworks, bridges, tunnels, platforms)
+//! and `create_rails.json` (tracks, signals, stops) beside it, and `/cor works` followed by
+//! `/cor import arnis` build them.
+
+mod geom;
+mod line;
+mod net;
+mod plan;
+mod route;
+mod station;
+mod survey;
+mod works;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: railgen <world folder> [--stations N] [--spacing BLOCKS]
+       railgen --demo <folder> [--stations N] [--spacing BLOCKS]
+
+Reads rail_survey.json from the world folder (written by /cor survey) and writes
+rail_works.json and create_rails.json into it. --demo plans on made-up hills instead
+and writes their survey too.";
+
+fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let mut dir = None;
+    let mut demo = false;
+    let mut options = plan::Options { stations: 3, spacing: 900.0 };
+    while let Some(arg) = args.next() {
+        let mut number = |what: &str| -> Result<f64, String> {
+            args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).ok_or(format!("{what} needs a number\n\n{USAGE}"))
+        };
+        match arg.as_str() {
+            "--demo" => demo = true,
+            "--stations" => options.stations = number("--stations")? as usize,
+            "--spacing" => options.spacing = number("--spacing")?,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ if dir.is_none() && !arg.starts_with('-') => dir = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
+        }
+    }
+    let dir = dir.ok_or(USAGE)?;
+    if options.stations < 2 {
+        return Err("a network needs at least 2 stations".into());
+    }
+    let survey = if demo {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let s = survey::Survey::synthetic(4096, 8);
+        s.save(&dir.join(survey::FILE_NAME)).map_err(|e| e.to_string())?;
+        s
+    } else {
+        survey::Survey::load(&dir.join(survey::FILE_NAME))?
+    };
+    let (net, works, summary) = plan::plan(&survey, &options)?;
+    works.write(&dir).map_err(|e| format!("{}: {e}", works::FILE_NAME))?;
+    net.write(&dir).map_err(|e| format!("{}: {e}", net::FILE_NAME))?;
+
+    println!("{} stations:", summary.stations.len());
+    for (name, x, y, z) in &summary.stations {
+        println!("  {name} at {x} {y} {z}");
+    }
+    for (i, (len, bridges, tunnels)) in summary.lines.iter().enumerate() {
+        println!(
+            "line {} to {}: {len} blocks, {} bridge(s) of {} blocks, {} tunnel(s) of {} blocks",
+            summary.stations[i].0, summary.stations[i + 1].0, bridges.1, bridges.0, tunnels.1, tunnels.0
+        );
+    }
+    for (bridge, len, (x, y, z)) in &summary.structures {
+        println!("  {} of {len} blocks at {x} {y} {z}", if *bridge { "bridge" } else { "tunnel" });
+    }
+    println!(
+        "{} tracks, {} signals and stops, {} building steps written to {}",
+        net.tracks.len(),
+        net.features.len(),
+        works.len(),
+        dir.display()
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
