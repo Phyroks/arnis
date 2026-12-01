@@ -646,6 +646,9 @@ struct ShedCell {
     side: ShedSide,
     /// A wall cell's window rows.
     window: bool,
+    /// Lowest block kept open under the roof, where the tracks under it are planned for Create:
+    /// in a cutting the ground between them would stand as columns up to the roof.
+    open_from: Option<i32>,
 }
 
 /// An arched train shed of glass and steel over platforms.
@@ -1943,6 +1946,15 @@ impl StationIndex {
             } else {
                 length
             };
+            // The planned rails under it (`--create-rails`): the middle height of them.
+            let mut planned: Vec<i32> = fp
+                .iter()
+                .flat_map(|c| near_tracks.get(c).into_iter().flatten())
+                .filter(|t| !t.tunnel)
+                .filter_map(|t| t.planned)
+                .collect();
+            planned.sort_unstable();
+            let rails = planned.get(planned.len() / 2).copied();
             // The ground it stands on: under its platforms, else the lowest terrain.
             let mut ys: Vec<i32> = fp.iter().filter_map(|c| level.get(c).copied()).collect();
             ys.sort_unstable();
@@ -2047,6 +2059,7 @@ impl StationIndex {
                     skin,
                     side,
                     window: (2..=SHED_BAY - 2).contains(&bay),
+                    open_from: rails.map(|r| level.get(&(x, z)).map_or(r, |top| top + 1)),
                 });
             }
             self.sheds.push(Shed {
@@ -3357,7 +3370,7 @@ impl StationIndex {
             render_surface(editor, station);
         }
         for shed in self.sheds.iter().filter(|s| overlaps(&s.bbox)) {
-            render_shed(editor, shed);
+            render_shed(editor, shed, voids);
         }
         for hall in self.halls.iter().filter(|h| overlaps(&h.bbox)) {
             render_hall(editor, hall, voids);
@@ -3627,12 +3640,15 @@ fn render_props(editor: &mut WorldEditor, c: &DeckCell, y: i32, low: bool, name:
     }
 }
 
-fn render_shed(editor: &mut WorldEditor, shed: &Shed) {
+fn render_shed(editor: &mut WorldEditor, shed: &Shed, voids: &mut Vec<StationVoid>) {
     for c in &shed.cells {
         if !editor.in_bounds(c.x, c.z) {
             continue;
         }
         let (x, z) = (c.x, c.z);
+        if let (Some(open), ShedSide::None) = (c.open_from, c.side) {
+            void(editor, voids, x, z, open, c.lo - 1);
+        }
         for y in c.lo..=c.hi {
             put(editor, c.skin, x, y, z);
         }
