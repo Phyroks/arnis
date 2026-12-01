@@ -2579,6 +2579,11 @@ impl StationIndex {
             let Some(route) = route else {
                 continue;
             };
+            // No flight opens in a track's bed: an entrance mapped in a yard, as over the halls
+            // under a main station's tracks, would leave a pit among the rails.
+            if route.cells_used().any(|(x, z)| editor.on_rail_bed(x, z)) {
+                continue;
+            }
             taken.extend(route.cells_used());
             self.build_entrance(route, &surface_at);
         }
