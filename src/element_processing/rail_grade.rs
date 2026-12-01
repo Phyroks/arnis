@@ -975,17 +975,28 @@ pub(crate) fn profile(
             *r = r.max(needed);
         }
     }
-    // Likewise down from a pin to where it has to pass under another track, as steep as that
-    // takes up to the steepest ramp Create lays.
-    for b in (0..n).filter(|&b| upper[b].is_finite()) {
-        let before = pinned.iter().rev().find(|&&p| p < b);
-        let after = pinned.iter().find(|&&p| p > b);
-        for &a in before.into_iter().chain(after) {
-            let drop = pins[a].unwrap() - upper[b];
-            if drop <= 0.0 {
+    // Likewise between a pin and where the line has to pass under or over another track, and
+    // between passing over one track and under another, as steep as that takes up to the
+    // steepest ramp Create lays.
+    let bounded: Vec<usize> = (0..n)
+        .filter(|&b| upper[b].is_finite() || lower[b].is_finite())
+        .collect();
+    let top = |i: usize| pins[i].unwrap_or(upper[i]);
+    let bottom = |i: usize| pins[i].unwrap_or(lower[i]);
+    for &b in &bounded {
+        for &a in pinned.iter().chain(&bounded) {
+            if a == b {
+                continue;
+            }
+            // Over a track at b and no higher than a, or under one at b and no lower than a.
+            let drop = (lower[b] - top(a)).max(bottom(a) - upper[b]);
+            if !drop.is_finite() || drop <= 0.0 {
                 continue;
             }
             let needed = (drop / a.abs_diff(b) as f64).min(STEEPEST_RAMP);
+            if needed <= grade {
+                continue;
+            }
             let (from, to) = (a.min(b), a.max(b));
             for r in &mut rise[from + 1..=to] {
                 *r = r.max(needed);
@@ -1265,6 +1276,34 @@ mod tests {
         assert_eq!((z[50], z[150]), (64.0, 57.0));
         for w in z.windows(2) {
             assert!((w[1] - w[0]).abs() <= 0.07 + 1e-9, "{} to {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn a_bridge_between_pins_climbs_as_steeply_as_it_takes_to_pass_over_a_track() {
+        // Pinned 20 cells either side of a track it must pass 6 blocks over: steeper than the grade.
+        let mut pins = vec![None; 100];
+        pins[30] = Some(64.0);
+        pins[70] = Some(64.0);
+        let mut lower = vec![f64::NEG_INFINITY; 100];
+        for l in &mut lower[48..=52] {
+            *l = 66.0;
+        }
+        let z = profile(
+            &vec![64.0; 100],
+            &pins,
+            10,
+            0.02,
+            &lower,
+            &vec![f64::INFINITY; 100],
+        );
+        assert!(
+            z[48..=52].iter().all(|&y| y >= 66.0 - 1e-9),
+            "{:?}",
+            &z[44..57]
+        );
+        for w in z.windows(2) {
+            assert!((w[1] - w[0]).abs() <= STEEPEST_RAMP + 1e-9);
         }
     }
 
