@@ -63,6 +63,8 @@ const BRIDGE_CLEARANCE: f64 = 2.0;
 const CROSSING_CLEARANCE: f64 = 6.0;
 /// Steepest a line ramps to pass under another track: Create's steepest track, 1 in 8.
 const STEEPEST_RAMP: f64 = 0.125;
+/// Cells either way of a near meeting of two tracks whose stretches tell a crossing.
+const CROSS_SPAN: usize = 4;
 /// Times the lines are planned again for the room their crossings need.
 const CROSSING_PASSES: usize = 3;
 /// How far around a cell a line already done counts as running beside it.
@@ -198,14 +200,17 @@ type Demands = FnvHashMap<(u64, usize), (f64, f64)>;
 
 /// The room a train needs where tracks cross on different levels with too little between:
 /// `CROSSING_CLEARANCE` between their rails. Of two storeys of a station the one farther from
-/// the street makes the room, up or down; otherwise only the lower goes down, a tunnel or a
-/// bridge on a lower layer: lifting a bridge would lift its line out of the stations around it.
+/// the street makes the room, up or down; otherwise a bridge over a track rises, on ramps with
+/// embankments, and a tunnel, or a bridge on a lower layer, under one goes down. A track on the
+/// ground keeps to its station or its ground.
 fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
-    let mut at: FnvHashMap<(i32, i32), Vec<(usize, i32)>> = FnvHashMap::default();
+    // The track cells on each block column: way, cell and planned height.
+    type Cells = FnvHashMap<(i32, i32), Vec<(usize, usize, i32)>>;
+    let mut at: Cells = FnvHashMap::default();
     for (w, t) in ways.iter().enumerate() {
         if let Some(ys) = grades.get(&t.way.id) {
             for (j, &c) in t.cells.iter().enumerate() {
-                at.entry(c).or_default().push((w, ys[j]));
+                at.entry(c).or_default().push((w, j, ys[j]));
             }
         }
     }
@@ -222,9 +227,14 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
             let mine = ys[j] as f64;
             for dx in -1..=1 {
                 for dz in -1..=1 {
-                    for &(v, y) in at.get(&(x + dx, z + dz)).into_iter().flatten() {
-                        // Tracks sharing a node meet there, at a switch or a joint.
-                        if v == w || !nodes[w].is_disjoint(&nodes[v]) {
+                    for &(v, k, y) in at.get(&(x + dx, z + dz)).into_iter().flatten() {
+                        // Tracks sharing a node meet there, at a switch or a joint; so do two
+                        // that only come close, running into a switch on the next way: only
+                        // where they cross over each other is it a crossing.
+                        if v == w
+                            || !nodes[w].is_disjoint(&nodes[v])
+                            || !cross(&t.cells, j, &ways[v].cells, k)
+                        {
                             continue;
                         }
                         let o = &ways[v];
@@ -256,7 +266,7 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                             .or_insert((f64::NEG_INFINITY, f64::INFINITY));
                         if over(o, t) && theirs - mine < CROSSING_CLEARANCE && moves {
                             entry.1 = entry.1.min(theirs - CROSSING_CLEARANCE);
-                        } else if storeys_apart(t, o)
+                        } else if (storeys_apart(t, o) || t.structure == Structure::Bridge)
                             && over(t, o)
                             && mine - theirs < CROSSING_CLEARANCE
                             && moves
@@ -270,6 +280,23 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
     }
     out.retain(|_, (lo, hi)| lo.is_finite() || hi.is_finite());
     out
+}
+
+/// Whether two tracks cross over each other about cell `j` of `a` and cell `k` of `b`: their
+/// stretches `CROSS_SPAN` cells either way of those cut through each other, one passing from one
+/// side of the other to its other side, as two tracks running together into a switch do not.
+fn cross(a: &[(i32, i32)], j: usize, b: &[(i32, i32)], k: usize) -> bool {
+    let span = |c: &[(i32, i32)], i: usize| {
+        (
+            c[i.saturating_sub(CROSS_SPAN)],
+            c[(i + CROSS_SPAN).min(c.len() - 1)],
+        )
+    };
+    let side = |o: (i32, i32), p: (i32, i32), q: (i32, i32)| {
+        ((p.0 - o.0) as i64 * (q.1 - o.1) as i64 - (p.1 - o.1) as i64 * (q.0 - o.0) as i64).signum()
+    };
+    let ((p1, p2), (q1, q2)) = (span(a, j), span(b, k));
+    side(q1, q2, p1) * side(q1, q2, p2) < 0 && side(p1, p2, q1) * side(p1, p2, q2) < 0
 }
 
 /// Plans every line of `ways` in turn, keeping to the `demands` of crossings.
