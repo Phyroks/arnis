@@ -219,6 +219,8 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
         .map(|t| t.way.nodes.iter().map(|n| n.id).collect())
         .collect();
     let mut out = Demands::default();
+    // Upper tunnels to lift, kept apart: one that passes under another track lifted towards it.
+    let mut lifts: Vec<((u64, usize), f64)> = Vec::new();
     for (w, t) in ways.iter().enumerate() {
         let Some(ys) = grades.get(&t.way.id) else {
             continue;
@@ -270,7 +272,23 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                         let entry = out
                             .entry((t.way.id, j))
                             .or_insert((f64::NEG_INFINITY, f64::INFINITY));
-                        if over(o, t) && theirs - mine < CROSSING_CLEARANCE && moves {
+                        // Two tunnels each give half: the lower one alone would dive twice as
+                        // steeply to its stations.
+                        let tunnels =
+                            t.structure == Structure::Tunnel && o.structure == Structure::Tunnel;
+                        if tunnels && !storeys_apart(t, o) && (over(o, t) || over(t, o)) {
+                            let gap = if over(o, t) {
+                                theirs - mine
+                            } else {
+                                mine - theirs
+                            };
+                            let short = (CROSSING_CLEARANCE - gap) / 2.0;
+                            if short > 0.0 && over(o, t) {
+                                entry.1 = entry.1.min(theirs - CROSSING_CLEARANCE);
+                            } else if short > 0.0 {
+                                lifts.push(((t.way.id, j), mine + short));
+                            }
+                        } else if over(o, t) && theirs - mine < CROSSING_CLEARANCE && moves {
                             entry.1 = entry.1.min(theirs - CROSSING_CLEARANCE);
                         } else if (storeys_apart(t, o) || t.structure == Structure::Bridge)
                             && over(t, o)
@@ -282,6 +300,17 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                     }
                 }
             }
+        }
+    }
+    let under: fnv::FnvHashSet<u64> = out
+        .iter()
+        .filter(|(_, (_, hi))| hi.is_finite())
+        .map(|(k, _)| k.0)
+        .collect();
+    for (key, lo) in lifts {
+        if !under.contains(&key.0) {
+            let entry = out.entry(key).or_insert((f64::NEG_INFINITY, f64::INFINITY));
+            entry.0 = entry.0.max(lo);
         }
     }
     out.retain(|_, (lo, hi)| lo.is_finite() || hi.is_finite());
