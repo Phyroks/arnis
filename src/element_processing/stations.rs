@@ -1276,9 +1276,16 @@ impl StationIndex {
                     over += 1;
                 }
             }
+            // Over its tracks too: platforms mapped a storey under the street, as at a terminus
+            // in a cutting, are not counted, but the hall still spans their tracks.
+            let rails = cover
+                .cells
+                .iter()
+                .filter(|c| tracks.get(c).is_some_and(|ts| ts.iter().any(|t| !t.tunnel)))
+                .count();
             if cover.shed
                 && cover.cells.len() >= SHED_MIN_CELLS
-                && over * 100 >= cover.cells.len() * 15
+                && (over * 100 >= cover.cells.len() * 15 || rails * 100 >= cover.cells.len() * 8)
                 && span_across(&cover.cells) >= SHED_MIN_SPAN
             {
                 sheds.push(cover);
