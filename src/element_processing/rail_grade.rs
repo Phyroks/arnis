@@ -158,7 +158,8 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
         .collect();
     // Most important first, then longest.
     ways.sort_by_key(|t| (line_class(t.way).2, std::cmp::Reverse(t.cells.len())));
-    let mut yard_heights = yards(&ways, &ground, &FnvHashMap::default());
+    let platforms = platform_zone(elements);
+    let mut yard_heights = yards(&ways, &ground, &FnvHashMap::default(), &platforms);
     // Planned once, then again with the room each track crossing another on another level needs
     // there: which tracks it crosses, and at what height, is only known once all are planned.
     let mut demands = Demands::default();
@@ -189,7 +190,7 @@ pub fn plan(elements: &[ProcessedElement], ground: impl Fn(i32, i32) -> i32) -> 
                 }
             }
         }
-        yard_heights = yards(&ways, &ground, &lifts);
+        yard_heights = yards(&ways, &ground, &lifts, &platforms);
         grades = plan_lines(&ways, &yard_heights, &ground, &demands);
     }
     grades
@@ -717,13 +718,46 @@ const STOREY_HEIGHT: f64 = CROSSING_CLEARANCE;
 /// Times the storeys of the stations are moved apart, one pair after another.
 const STOREY_PASSES: usize = 4;
 
+/// Farthest a track's middle lies from a platform it serves, in cells.
+const PLATFORM_REACH: i32 = 4;
+
+/// Cells within `PLATFORM_REACH` of a mapped platform's outline.
+fn platform_zone(elements: &[ProcessedElement]) -> fnv::FnvHashSet<(i32, i32)> {
+    let mut out = fnv::FnvHashSet::default();
+    let platforms = elements.iter().filter_map(|e| match e {
+        ProcessedElement::Way(w) if is_platform(w) => Some(w),
+        _ => None,
+    });
+    for w in platforms {
+        for (x, z) in track_cells(w).0 {
+            for dx in -PLATFORM_REACH..=PLATFORM_REACH {
+                for dz in -PLATFORM_REACH..=PLATFORM_REACH {
+                    out.insert((x + dx, z + dz));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A railway platform, not a bus stop's.
+fn is_platform(w: &ProcessedWay) -> bool {
+    let tag = |k: &str| w.tags.get(k).map(String::as_str);
+    (tag("railway") == Some("platform") || tag("public_transport") == Some("platform"))
+        && tag("highway").is_none()
+        && w.nodes.len() >= 2
+}
+
 /// The planned height of every track cell in a station or a yard: where tracks lie side by side
 /// they lie level at one height, so neighbouring tracks never step against each other.
-/// A cell of `lifts` lifts its station to at least that height.
+/// A cell of `lifts` lifts its station to at least that height. Tracks along a platform, in
+/// `platforms`, belong to their station however few run beside them: the outer track of a
+/// station, a wide platform away from the next, would step against it.
 fn yards(
     ways: &[TrackWay],
     ground: &impl Fn(i32, i32) -> i32,
     lifts: &FnvHashMap<(i32, i32), f64>,
+    platforms: &fnv::FnvHashSet<(i32, i32)>,
 ) -> FnvHashMap<(i32, i32), f64> {
     let bucket = |x: i32, z: i32| (x.div_euclid(YARD_NEAR), z.div_euclid(YARD_NEAR));
     let on_ground = |t: &TrackWay| t.structure == Structure::Ground;
@@ -771,7 +805,7 @@ fn yards(
                 .iter()
                 .filter(|n| (YARD_APART.pow(2)..=YARD_NEAR.pow(2)).contains(&n.1))
                 .count();
-            if beside + 1 >= YARD_TRACKS {
+            if beside + 1 >= YARD_TRACKS || platforms.contains(&(x, z)) {
                 core.push((w, x, z));
             }
         }
