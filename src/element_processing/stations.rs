@@ -2290,6 +2290,26 @@ impl StationIndex {
                 break;
             }
         }
+        // Where Create's track is planned (`--create-rails`), the hall lies round its rails: at
+        // its own depth the rails would hang in the hall's air or run through its roof. A hall
+        // with no room for itself there leaves the tracks to their bore, which follows the plan.
+        for (k, (draft, _, surface)) in halls.iter().enumerate() {
+            // The height most of its tracks lie at: the platforms', not a ramp running on out of it.
+            let mut count: FnvHashMap<i32, usize> = FnvHashMap::default();
+            for t in through[k].iter().filter(|t| draft.members.contains(&t.way)) {
+                if let Some(y) = t.planned {
+                    *count.entry(y).or_default() += 1;
+                }
+            }
+            let planned = count
+                .into_iter()
+                .max_by_key(|&(y, n)| (n, -y))
+                .map(|(y, _)| y);
+            if let Some(rail) = planned {
+                let floor = rail - 1;
+                floors[k] = (surface - floor > HALL_HEIGHT && floor >= lowest).then_some(floor);
+            }
+        }
 
         // Every hall's own tracks keep its floor through it.
         let mut level_tracks: Vec<FnvHashSet<(i32, i32)>> =

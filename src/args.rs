@@ -1664,7 +1664,9 @@ pub fn apply_feature_needs(args: &mut Args) {
     if !args.buildings {
         args.mapillary_facades = Some(false);
     }
-    if args.caves || args.disasters {
+    // Create's tracks run through rock in tunnels and halls; over arnis' thin crust they would
+    // hang in the void, and their ballast would fall into it.
+    if args.caves || args.disasters || args.create_rails {
         args.fillground = true;
     }
     if args.disasters {
@@ -2515,6 +2517,7 @@ mod tests {
         let higher = parse(&["--disasters", "--ground-level", "10"]);
         assert_eq!(higher.ground_level, 10);
         assert!(parse(&["--caves"]).fillground);
+        assert!(parse(&["--create-rails"]).fillground);
     }
 
     #[test]
