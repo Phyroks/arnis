@@ -230,14 +230,20 @@ fn crossing_demands(ways: &[TrackWay], grades: &Grades) -> Demands {
                     for &(v, k, y) in at.get(&(x + dx, z + dz)).into_iter().flatten() {
                         // Tracks sharing a node meet there, at a switch or a joint; so do two
                         // that only come close, running into a switch on the next way: only
-                        // where they cross over each other is it a crossing.
+                        // where they cross over each other is it a crossing. A tunnel or a bridge
+                        // already a level apart from a track on another layer, though, runs over
+                        // or under it however they meet, even along it.
+                        let o = &ways[v];
+                        let stacked = o.layer != t.layer
+                            && (o.structure != Structure::Ground
+                                || t.structure != Structure::Ground)
+                            && (y as f64 - mine).abs() >= 2.0;
                         if v == w
                             || !nodes[w].is_disjoint(&nodes[v])
-                            || !cross(&t.cells, j, &ways[v].cells, k)
+                            || !(stacked || cross(&t.cells, j, &ways[v].cells, k))
                         {
                             continue;
                         }
-                        let o = &ways[v];
                         // A track on the ground keeps to its station or its ground, unless it
                         // is a station's lower storey: lowered in a cutting under a bridge, it
                         // would ramp down for hundreds of blocks beside the tracks next to it.
@@ -1190,6 +1196,59 @@ mod tests {
             over - under >= CROSSING_CLEARANCE as i32,
             "a train fits under: rails at {over} over {under}"
         );
+    }
+
+    #[test]
+    fn a_tunnel_along_under_a_track_leaves_room_for_a_train() {
+        use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
+        let node = |id: u64, x: i32, z: i32| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z,
+        };
+        let way = |id: u64, nodes: Vec<ProcessedNode>, extra: &[(&str, &str)]| {
+            let tags = [("railway", "rail")]
+                .iter()
+                .chain(extra)
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            ProcessedElement::Way(ProcessedWay { id, nodes, tags })
+        };
+        // A line along x over a low hill, and a tunnel through the hill right under it for a
+        // stretch, never crossing it.
+        let elements = vec![
+            way(1, vec![node(1, 0, 300), node(2, 800, 300)], &[]),
+            way(2, vec![node(11, 0, 360), node(12, 150, 360)], &[]),
+            way(
+                3,
+                vec![
+                    node(12, 150, 360),
+                    node(13, 300, 301),
+                    node(14, 500, 301),
+                    node(15, 650, 360),
+                ],
+                &[("tunnel", "yes"), ("layer", "-1")],
+            ),
+            way(4, vec![node(15, 650, 360), node(16, 800, 360)], &[]),
+        ];
+        let grades = plan(
+            &elements,
+            |x, _| if (200..600).contains(&x) { 68 } else { 64 },
+        );
+        let (cells, _) = track_cells(match &elements[2] {
+            ProcessedElement::Way(w) => w,
+            _ => unreachable!(),
+        });
+        for (j, &(x, z)) in cells.iter().enumerate() {
+            if z == 301 && (350..450).contains(&x) {
+                let (over, under) = (grades[&1][x as usize], grades[&3][j]);
+                assert!(
+                    over - under >= CROSSING_CLEARANCE as i32,
+                    "a train fits under at {x}: rails at {over} over {under}"
+                );
+            }
+        }
     }
 
     #[test]
