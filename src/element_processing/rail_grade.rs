@@ -516,7 +516,9 @@ fn plan_lines(
             .filter(|&j| crossing_hi[j].is_finite())
             .map(|j| (j, crossing_hi[j]))
             .collect();
-        let ramp = grade;
+        // Into a station a line ramps at least as steeply as a yard's throat, else a main line with
+        // a gentle grade could keep to its yard nowhere near a switch and stand blocks over it.
+        let ramp = grade.max(YARD_THROAT_GRADE);
         let mut previous: Option<(usize, f64)> = None;
         for (i, &(c, structure, _)) in cells.iter().enumerate() {
             if structure != Structure::Ground || to_structure[i] <= YARD_RAMP {
@@ -704,6 +706,8 @@ const YARD_MERGE: f64 = 2.0;
 const YARD_CELLS: usize = 600;
 /// Cells before a tunnel a track leaves its yard's plane to ramp down.
 const YARD_RAMP: usize = 48;
+/// Least grade a line ramps at into and out of a station or yard.
+const YARD_THROAT_GRADE: f64 = 0.03;
 /// Most a line planned to a yard's height may change height from one cell to the next.
 const YARD_JUMP: f64 = 0.5;
 /// Times a line leaves the yards around its jumps and is planned again.
