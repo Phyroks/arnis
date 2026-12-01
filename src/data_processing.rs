@@ -350,7 +350,9 @@ fn process_element(
                     );
                 }
             } else if (way.tags.contains_key("building") || way.tags.contains_key("building:part"))
-                && editor.stations().is_some_and(|s| s.draws_building(way.id))
+                && editor
+                    .stations()
+                    .is_some_and(|s| s.draws_building(way.id) || s.under_shed(way))
             {
                 // A canopy or train shed over platforms, drawn with its station.
             } else if args.mode == GenerationMode::Blueprint

@@ -782,6 +782,8 @@ pub struct StationIndex {
     sheds: Vec<Shed>,
     /// Ways of canopies and sheds drawn here instead of by the building pass.
     drawn: FnvHashSet<u64>,
+    /// Cells under a shed drawn here: buildings mapped under it are its parts, which it replaces.
+    under_sheds: FnvHashSet<(i32, i32)>,
     /// Surface track cells near the platforms, kept where a shed is drawn.
     rails: FnvHashSet<(i32, i32)>,
     halls: Vec<Hall>,
@@ -1920,6 +1922,7 @@ impl StationIndex {
                 continue;
             }
             let inside: FnvHashSet<(i32, i32)> = fp.iter().copied().collect();
+            self.under_sheds.extend(fp.iter().copied());
             // The arch runs along the tracks under it, else along the shed's length.
             let length = Frame::of(fp.iter().copied());
             let (c2, s2) = fp
@@ -3089,6 +3092,21 @@ impl StationIndex {
     /// Whether the station draws this building way: a canopy or a train shed over platforms.
     pub fn draws_building(&self, way: u64) -> bool {
         !self.drawn.is_empty() && self.drawn.contains(&way)
+    }
+
+    /// Whether a building is mapped under a shed drawn here, most of its corners inside it: a
+    /// part of the station, a canopy or a hall, that the shed replaces. Drawn as well, their
+    /// floors and walls would hang between the tracks once the trains' room is cleared.
+    pub fn under_shed(&self, way: &ProcessedWay) -> bool {
+        if self.under_sheds.is_empty() || way.nodes.is_empty() {
+            return false;
+        }
+        let inside = way
+            .nodes
+            .iter()
+            .filter(|n| self.under_sheds.contains(&(n.x, n.z)))
+            .count();
+        inside * 4 >= way.nodes.len() * 3
     }
 
     /// Whether a surface platform covers (x, z).
