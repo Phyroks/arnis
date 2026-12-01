@@ -14,7 +14,7 @@ pub enum Kind {
 /// Blocks at each end of a line kept level with its station.
 pub const LEAD: usize = 32;
 /// Height above the ground from which a line is carried on a bridge instead of an embankment.
-const BRIDGE_HEIGHT: f64 = 6.0;
+const BRIDGE_HEIGHT: f64 = 10.0;
 /// Depth below the ground from which a line runs in a tunnel instead of a cutting.
 const TUNNEL_DEPTH: f64 = 11.0;
 /// Clear height a bridge keeps over water.
@@ -72,6 +72,8 @@ pub struct Profile {
     pub kind: Vec<Kind>,
     /// The ground there, or the water's surface.
     pub ground: Vec<f64>,
+    /// Whether there is water there.
+    pub wet: Vec<bool>,
 }
 
 impl Profile {
@@ -173,7 +175,7 @@ pub fn profile(s: &Survey, pts: &[V2], h0: f64, h1: f64, grade: f64, window: usi
             }
         })
         .collect();
-    let runs = |kind: &[Kind]| Profile { y: Vec::new(), kind: kind.to_vec(), ground: Vec::new() }.runs();
+    let runs = |kind: &[Kind]| Profile { y: Vec::new(), kind: kind.to_vec(), ground: Vec::new(), wet: Vec::new() }.runs();
     for (a, b, k) in runs(&kind) {
         let short_gap = k == Kind::Open
             && b - a < BRIDGE_GAP
@@ -195,7 +197,7 @@ pub fn profile(s: &Survey, pts: &[V2], h0: f64, h1: f64, grade: f64, window: usi
             kind[a..=b].fill(Kind::Open);
         }
     }
-    Ok(Profile { y, kind, ground })
+    Ok(Profile { y, kind, ground, wet })
 }
 
 #[cfg(test)]

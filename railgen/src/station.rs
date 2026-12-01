@@ -11,8 +11,12 @@ use crate::works::Works;
 
 /// Half the distance between the two line tracks.
 const HALF: f64 = TRACK_SPACING / 2.0;
-/// The outer platform tracks: a platform five blocks wide lies between them and the inner ones.
-const OUTER: f64 = HALF + 8.0;
+/// The outer platform tracks: a platform five blocks wide lies between them and the inner ones,
+/// `GAP` clear of both.
+const OUTER: f64 = HALF + 6.0 + 2.0 * GAP;
+/// Free blocks between a track's own block and a platform: one for the half of the track and
+/// of a train that reach past the track's block, one so that trains pass clear of the edge.
+const GAP: f64 = 2.0;
 /// Length of a platform, in blocks.
 pub const PLATFORM: f64 = 96.0;
 /// Length over which a track moves sideways to the next one.
@@ -124,7 +128,7 @@ fn rail(extra: &[(&'static str, &str)]) -> Tags {
 
 /// Whether `v` lies on one of the two platforms between an inner and an outer track.
 fn between_tracks(v: f64) -> bool {
-    v.abs() > HALF + 1.6 && v.abs() < OUTER - 1.6
+    v.abs() > HALF + GAP + 0.6 && v.abs() < OUTER - GAP - 0.6
 }
 
 /// A through station at lattice point `at`: the two line tracks run through the middle, an
@@ -254,7 +258,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str)
 
     f.ground(w, (-12.0, port_at), (-OUTER - APRON, yard2_v + APRON), |u, v| {
         // Two platforms between the tracks and one across their ends.
-        (u >= 4.0 && u <= platform_end && between_tracks(v)) || (u < stop - 0.5 && u >= -10.0 && v.abs() <= OUTER + 3.0)
+        (u >= 4.0 && u <= platform_end && between_tracks(v)) || (u < stop - GAP + 0.5 && u >= -10.0 && v.abs() <= OUTER + 3.0)
     });
     port
 }

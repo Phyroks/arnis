@@ -72,8 +72,9 @@ fn run() -> Result<(), String> {
             summary.stations[i].0, summary.stations[i + 1].0, bridges.1, bridges.0, tunnels.1, tunnels.0
         );
     }
-    for (bridge, len, (x, y, z)) in &summary.structures {
-        println!("  {} of {len} blocks at {x} {y} {z}", if *bridge { "bridge" } else { "tunnel" });
+    for (bridge, len, (x, y, z), [from, to]) in &summary.structures {
+        let kind = if *bridge { "bridge" } else { "tunnel" };
+        println!("  {kind} of {len} blocks at {x} {y} {z}, from {} {} to {} {}", from.0, from.1, to.0, to.1);
     }
     println!(
         "{} tracks, {} signals and stops, {} building steps written to {}",

@@ -44,8 +44,8 @@ pub struct Summary {
     pub stations: Vec<(String, i32, i32, i32)>,
     /// Per line: length, bridges as (blocks, count), tunnels as (blocks, count).
     pub lines: Vec<(usize, (usize, usize), (usize, usize))>,
-    /// Bridges (true) and tunnels: length and middle.
-    pub structures: Vec<(bool, usize, (i32, i32, i32))>,
+    /// Bridges (true) and tunnels: length, middle, and both ends as (x, z).
+    pub structures: Vec<(bool, usize, (i32, i32, i32), [(i32, i32); 2])>,
 }
 
 struct Site {
@@ -106,8 +106,31 @@ fn sites(s: &Survey, o: &Options) -> Vec<Site> {
     chosen
 }
 
-/// The stations in the order one line passes them: along the longest way across them.
-fn chain(mut sites: Vec<Site>) -> Vec<Site> {
+/// The stations in the order one line passes them: along the longest way across them, then
+/// with stretches of it turned around as long as that shortens the line, so it does not double
+/// back and cross itself.
+fn chain(sites: Vec<Site>) -> Vec<Site> {
+    let mut sites = across(sites);
+    let leg = |s: &[Site], i: usize, j: usize| if j < s.len() { s[i].at.sub(s[j].at).len() } else { 0.0 };
+    let mut shorter = true;
+    while shorter {
+        shorter = false;
+        for a in 0..sites.len() {
+            for b in a + 1..sites.len() {
+                // Turning a..=b around changes the legs into a and out of b.
+                let before = if a > 0 { leg(&sites, a - 1, a) } else { 0.0 } + leg(&sites, b, b + 1);
+                let after = if a > 0 { leg(&sites, a - 1, b) } else { 0.0 } + leg(&sites, a, b + 1);
+                if after + 1e-6 < before {
+                    sites[a..=b].reverse();
+                    shorter = true;
+                }
+            }
+        }
+    }
+    sites
+}
+
+fn across(mut sites: Vec<Site>) -> Vec<Site> {
     let mut far = (0, 0, -1.0);
     for i in 0..sites.len() {
         for j in i + 1..sites.len() {
@@ -239,7 +262,8 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             if kind != Kind::Open {
                 let mid = (a + b) / 2;
                 let at = (pts[mid].x as i32, prof.y[mid] as i32, pts[mid].z as i32);
-                summary.structures.push((kind == Kind::Bridge, b - a + 1, at));
+                let ends = [a, b].map(|i| (pts[i].x as i32, pts[i].z as i32));
+                summary.structures.push((kind == Kind::Bridge, b - a + 1, at, ends));
             }
         }
     }
