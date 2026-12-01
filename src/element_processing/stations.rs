@@ -2389,6 +2389,8 @@ impl StationIndex {
             let interior = dilate(&draft.core, 1);
             let level_tracks = std::mem::take(&mut level_tracks[k]);
             let bed_zone = dilate(&level_tracks, 1);
+            // A wall stands clear of a train passing its track, not right beside its rails.
+            let train_zone = dilate(&level_tracks, 2);
             let platform_cells: FnvHashSet<(i32, i32)> = interior
                 .iter()
                 .copied()
@@ -2400,6 +2402,8 @@ impl StationIndex {
                 if !interior.contains(&(x, z)) {
                     return if bed_zone.contains(&(x, z)) {
                         HallPart::Portal
+                    } else if train_zone.contains(&(x, z)) {
+                        HallPart::Trackbed
                     } else {
                         HallPart::Wall
                     };
