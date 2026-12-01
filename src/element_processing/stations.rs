@@ -42,6 +42,12 @@ const ENTRANCE_REACH: i32 = 160;
 const LANDING_TRIES: usize = 48;
 /// Steps of the flight from a platform up to the walk over the hall, one per block it climbs.
 const HALL_FLIGHT: i32 = HALL_HEIGHT - 1;
+
+/// Blocks a platform's top lies over the rail: one for Create's trains (`--create-rails`), whose
+/// floor rides a block over the bogey, so they are boarded level; none for minecarts.
+fn platform_rise() -> i32 {
+    i32::from(crate::create_rails::enabled())
+}
 /// How close halls of one line lie to share a floor.
 const SIBLING_REACH: i32 = 24;
 /// Cells either way along a track its heading is taken over.
@@ -1683,7 +1689,11 @@ impl StationIndex {
             out.push(DeckCell {
                 x,
                 z,
-                top: if low { 0 } else { level_at(x, z) },
+                top: if low {
+                    0
+                } else {
+                    level_at(x, z) + platform_rise()
+                },
                 deck: decks_of[k],
                 prop: props[k],
                 roof: roofs[k],
@@ -1691,7 +1701,7 @@ impl StationIndex {
                 back: back && decks_of[k] == Deck::Edge,
             });
             if !low && !elevated {
-                self.levels.push((x, z, level_at(x, z)));
+                self.levels.push((x, z, level_at(x, z) + platform_rise()));
             }
             self.tree_free.set(x, z);
             self.on_platform.set(x, z);
@@ -3002,7 +3012,7 @@ impl StationIndex {
                     x: c.0,
                     z: c.1,
                     part: EntrancePart::Glass {
-                        lo: floor + 2,
+                        lo: floor + 2 + platform_rise(),
                         hi: floor + 1 + k,
                     },
                 });
@@ -3668,8 +3678,11 @@ fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoi
                     Deck::Line => WHITE_CONCRETE,
                     _ => s.floor,
                 };
-                put(editor, top, x, f + 1, z);
-                void(editor, voids, x, z, f + 2, roof - 1);
+                for y in f + 1..f + 1 + platform_rise() {
+                    put(editor, s.floor, x, y, z);
+                }
+                put(editor, top, x, f + 1 + platform_rise(), z);
+                void(editor, voids, x, z, f + 2 + platform_rise(), roof - 1);
                 put(
                     editor,
                     if c.light { SEA_LANTERN } else { s.ceiling },
@@ -3691,18 +3704,24 @@ fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoi
                 }
                 Prop::Bench(a, b) => {
                     let (dx, dz) = step_of(a);
-                    put_with(editor, stairs(SPRUCE_STAIRS, b, false), x, f + 2, z);
+                    put_with(
+                        editor,
+                        stairs(SPRUCE_STAIRS, b, false),
+                        x,
+                        f + 2 + platform_rise(),
+                        z,
+                    );
                     if hall.platform.contains(&(x + dx, z + dz)) {
                         put_with(
                             editor,
                             stairs(SPRUCE_STAIRS, a, false),
                             x + dx,
-                            f + 2,
+                            f + 2 + platform_rise(),
                             z + dz,
                         );
                     }
                 }
-                Prop::Bin => put(editor, CAULDRON, x, f + 2, z),
+                Prop::Bin => put(editor, CAULDRON, x, f + 2 + platform_rise(), z),
                 _ => {}
             }
         }
