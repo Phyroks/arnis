@@ -5,7 +5,8 @@
 use crate::geom::V2;
 use crate::survey::Survey;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// The sixteen headings a line may take between lattice points, clockwise from east.
 pub const DIRS: [(i32, i32); 16] = [
@@ -56,6 +57,26 @@ pub struct Cfg {
 /// The least margin the search keeps around the two ends, in blocks.
 const REACH: f64 = 1500.0;
 
+/// A quick hash for the search's state numbers, which are spread well enough already.
+#[derive(Default)]
+struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (v ^ (v >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
 pub fn route(
     s: &Survey,
     from: (i32, i32),
@@ -103,19 +124,18 @@ pub fn route(
         }
     }
 
-    let index = |ix: i64, iz: i64, h: usize, run: i64| (((iz * nx + ix) * 16 + h as i64) * runs + run) as usize;
-    let states = (nx * nz * 16 * runs) as usize;
-    let mut best = vec![f32::INFINITY; states];
-    let mut prev = vec![u32::MAX; states];
+    let index = |ix: i64, iz: i64, h: usize, run: i64| (((iz * nx + ix) * 16 + h as i64) * runs + run) as u64;
+    // Only the states the search reaches, each with its cost and the state it came from: a long
+    // line's whole lattice of states would not fit in memory.
+    let mut best: HashMap<u64, (f32, u64), BuildHasherDefault<Mix>> = HashMap::default();
     let mut heap = BinaryHeap::new();
     let estimate = |ix: i64, iz: i64| (((ix - gx).pow(2) + (iz - gz).pow(2)) as f32).sqrt() * cell as f32;
     let start = index(sx, sz, h0, 0);
-    best[start] = 0.0;
-    heap.push((Reverse((estimate(sx, sz) * 8.0) as u64), start as u32));
+    best.insert(start, (0.0, u64::MAX));
+    heap.push((Reverse((estimate(sx, sz) * 8.0) as u64), start));
     let mut goal = None;
 
-    while let Some((_, state)) = heap.pop() {
-        let state = state as usize;
+    while let Some((Reverse(key), state)) = heap.pop() {
         let run = state as i64 % runs;
         let h = (state as i64 / runs % 16) as usize;
         let at = state as i64 / runs / 16;
@@ -124,7 +144,11 @@ pub fn route(
             goal = Some(state);
             break;
         }
-        let here = best[state];
+        let here = best[&state].0;
+        // Popped again after a cheaper way was found: that one was handled already.
+        if key > ((here + estimate(ix, iz)) * 8.0) as u64 + 1 {
+            continue;
+        }
         for turn in [-1i64, 0, 1] {
             if turn != 0 && run < runs - 1 {
                 continue;
@@ -155,10 +179,9 @@ pub fn route(
             let nrun = if turn != 0 { steps.min(runs - 1) } else { (run + steps).min(runs - 1) };
             let next = index(jx, jz, nh, nrun);
             let total = here + cost as f32;
-            if total < best[next] {
-                best[next] = total;
-                prev[next] = state as u32;
-                heap.push((Reverse(((total + estimate(jx, jz)) * 8.0) as u64), next as u32));
+            if best.get(&next).is_none_or(|&(known, _)| total < known) {
+                best.insert(next, (total, state));
+                heap.push((Reverse(((total + estimate(jx, jz)) * 8.0) as u64), next));
             }
         }
     }
@@ -168,10 +191,10 @@ pub fn route(
     loop {
         let at = state as i64 / runs / 16;
         out.push(world(at % nx, at / nx));
-        if prev[state] == u32::MAX {
-            break;
+        match best[&state].1 {
+            u64::MAX => break,
+            before => state = before,
         }
-        state = prev[state] as usize;
     }
     out.reverse();
     Some(out)
