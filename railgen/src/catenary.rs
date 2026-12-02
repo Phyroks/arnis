@@ -203,7 +203,8 @@ mod tests {
         // At most a span apart, the last mast at the track's end.
         let xs: Vec<i32> = c.arms.iter().map(|a| a.pos[0]).collect();
         assert!(xs.windows(2).all(|w| w[1] - w[0] <= SPAN as i32), "{xs:?}");
-        assert_eq!(*xs.last().unwrap(), 200);
+        // At x 200.5, in the block a half up as all of railgen rounds it.
+        assert_eq!(*xs.last().unwrap(), 201);
         assert_eq!(c.spans.len(), c.arms.len() - 1);
         // Along +x the right is +z: the masts there, the arms pointing back to the track (north).
         assert!(c.arms.iter().all(|arm| arm.pos[2] == 2 && arm.yaw16 == 8), "{:?}", c.arms.iter().map(|a| (a.pos, a.yaw16)).collect::<Vec<_>>());
