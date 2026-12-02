@@ -56,6 +56,8 @@ pub struct Cfg {
 /// `blocked` keeps the line out of places, other stations above all.
 /// The least margin the search keeps around the two ends, in blocks.
 const REACH: f64 = 1500.0;
+/// Most states the search takes from its queue before it gives up.
+const MAX_STEPS: usize = 12_000_000;
 
 /// A quick hash for the search's state numbers, which are spread well enough already.
 #[derive(Default)]
@@ -135,7 +137,13 @@ pub fn route(
     heap.push((Reverse((estimate(sx, sz) * 8.0) as u64), start));
     let mut goal = None;
 
+    let mut popped = 0usize;
     while let Some((Reverse(key), state)) = heap.pop() {
+        // A search that has gone this far finds no way worth building: give up.
+        popped += 1;
+        if popped > MAX_STEPS {
+            return None;
+        }
         let run = state as i64 % runs;
         let h = (state as i64 / runs % 16) as usize;
         let at = state as i64 / runs / 16;
