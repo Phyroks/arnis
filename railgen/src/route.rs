@@ -50,6 +50,8 @@ pub struct Cfg {
     pub structure_cost: f64,
     /// How much dearer a block over water is.
     pub water_cost: f64,
+    /// What a change of heading costs, in lattice cells of open line.
+    pub turn_cost: f64,
 }
 
 /// Lattice points from `from` to `to`, leaving along heading `h0` and arriving along `h1`.
@@ -131,17 +133,25 @@ pub fn route(
     // line's whole lattice of states would not fit in memory.
     let mut best: HashMap<u64, (f32, u64), BuildHasherDefault<Mix>> = HashMap::default();
     let mut heap = BinaryHeap::new();
-    let estimate = |ix: i64, iz: i64| (((ix - gx).pow(2) + (iz - gz).pow(2)) as f32).sqrt() * cell as f32;
+    // Leaning toward the goal the longer the way: a little less than the cheapest way, found
+    // with far fewer steps.
+    let lean = (1.0 + apart / 4000.0).min(3.0) as f32;
+    let estimate = |ix: i64, iz: i64| (((ix - gx).pow(2) + (iz - gz).pow(2)) as f32).sqrt() * cell as f32 * lean;
     let start = index(sx, sz, h0, 0);
     best.insert(start, (0.0, u64::MAX));
     heap.push((Reverse((estimate(sx, sz) * 8.0) as u64), start));
     let mut goal = None;
 
     let mut popped = 0usize;
+    // More for a longer way.
+    let max_steps = (MAX_STEPS as f64 * (apart / 3000.0).max(1.0)) as usize;
     while let Some((Reverse(key), state)) = heap.pop() {
         // A search that has gone this far finds no way worth building: give up.
         popped += 1;
-        if popped > MAX_STEPS {
+        if popped > max_steps {
+            if std::env::var("RAILGEN_DEBUG").is_ok() {
+                eprintln!("route {from:?} to {to:?}: gave up after {popped} steps, {} states", best.len());
+            }
             return None;
         }
         let run = state as i64 % runs;
@@ -182,7 +192,7 @@ pub fn route(
             let water = if wet { c.water_cost * (1.0 + (depth / 6.0).min(6.0)) } else { 0.0 };
             let mut cost = len * (1.0 + (1.5 * over).min(c.structure_cost) + water);
             if turn != 0 {
-                cost += 0.3 * cell as f64;
+                cost += c.turn_cost * cell as f64;
             }
             let nrun = if turn != 0 { steps.min(runs - 1) } else { (run + steps).min(runs - 1) };
             let next = index(jx, jz, nh, nrun);
@@ -194,6 +204,9 @@ pub fn route(
         }
     }
 
+    if goal.is_none() && std::env::var("RAILGEN_DEBUG").is_ok() {
+        eprintln!("route {from:?} to {to:?}: no way after {popped} steps, grid {nx} x {nz}");
+    }
     let mut state = goal?;
     let mut out = Vec::new();
     loop {
@@ -215,7 +228,7 @@ mod tests {
     #[test]
     fn a_route_leaves_and_arrives_along_the_station_tracks() {
         let s = Survey::synthetic(4096, 8);
-        let cfg = Cfg { cell: 16, min_run: 3, grade: 0.03, structure_cost: 4.0, water_cost: 3.0 };
+        let cfg = Cfg { cell: 16, min_run: 3, grade: 0.03, structure_cost: 4.0, water_cost: 3.0, turn_cost: 0.3 };
         let path = route(&s, (-800, -640), 0, (800, 320), 0, &cfg, &|_, _| false).expect("a way");
         assert_eq!(path[0], V2::new(-800.0, -640.0));
         assert_eq!(*path.last().unwrap(), V2::new(800.0, 320.0));

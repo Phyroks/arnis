@@ -246,6 +246,9 @@ struct Class {
     /// What bridges, tunnels and water cost the route, against open line on level ground.
     structure_cost: f64,
     water_cost: f64,
+    /// What a change of heading costs the route, in lattice cells of open line: a high-speed line
+    /// would rather run on straight, for its stations.
+    turn_cost: f64,
     /// Whether the line has noise barriers where it passes a station's town.
     barriers: bool,
     system: System,
@@ -257,7 +260,7 @@ struct Class {
 /// The line from station to station: it follows the ground and bends where that saves building.
 /// An older line: H/V signals, blocks of 2 km in life and distant signals of their own 1 km
 /// before each main signal, as measured.
-const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, barriers: false, system: System::Hv, block: 512.0, braking: 256.0 };
+const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, turn_cost: 0.3, barriers: false, system: System::Hv, block: 512.0, braking: 256.0 };
 /// A second local line, on the far side of the high-speed line: Ks signals, so that the map has
 /// areas of both systems.
 const LOCAL_KS: Class = Class { system: System::Ks, ..LOCAL };
@@ -265,7 +268,7 @@ const LOCAL_KS: Class = Class { system: System::Ks, ..LOCAL };
 const BRANCH: Class = Class { radius: 160.0, ..LOCAL };
 /// The high-speed line between the two termini: wide curves, gentle gradients, and it would
 /// rather bridge and tunnel than turn. Ks signals, each announcing the next.
-const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
+const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, turn_cost: 4.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
 /// How far from a station a high-speed line is walled against its noise.
 const EARSHOT: f64 = 700.0;
 /// How far one line keeps from another, in lattice cells.
@@ -276,6 +279,12 @@ type End = (V2, V2, i32);
 
 /// A line's course and heights from one end to the other, keeping out of `blocked`.
 fn course(s: &Survey, from: End, to: End, class: &Class, blocked: &dyn Fn(f64, f64) -> bool) -> Result<(Vec<V2>, Profile), String> {
+    let path = path_of(s, from, to, class, blocked)?;
+    shape(s, &path, from.2, to.2, class)
+}
+
+/// The lattice points a line passes from one end to the other.
+fn path_of(s: &Survey, from: End, to: End, class: &Class, blocked: &dyn Fn(f64, f64) -> bool) -> Result<Vec<V2>, String> {
     // Straights between two bends long enough for both to take the full radius.
     let min_run = (0.4 * class.radius / CELL as f64).ceil() as u32;
     let cfg = route::Cfg {
@@ -284,13 +293,17 @@ fn course(s: &Survey, from: End, to: End, class: &Class, blocked: &dyn Fn(f64, f
         grade: class.grade,
         structure_cost: class.structure_cost,
         water_cost: class.water_cost,
+        turn_cost: class.turn_cost,
     };
     let lattice = |p: V2| (p.x as i32, p.z as i32);
     let (h0, h1) = (route::heading(from.1), route::heading(to.1.scale(-1.0)));
-    let path = route::route(s, lattice(from.0), h0, lattice(to.0), h1, &cfg, blocked)
-        .ok_or_else(|| "no way through the terrain".to_string())?;
-    let pts = line::centreline(&path, class.radius);
-    let prof = line::profile(s, &pts, from.2 as f64, to.2 as f64, class.grade, class.window)?;
+    route::route(s, lattice(from.0), h0, lattice(to.0), h1, &cfg, blocked).ok_or_else(|| "no way through the terrain".to_string())
+}
+
+/// A line's course along lattice points `path`, and its heights from `h0` to `h1`.
+fn shape(s: &Survey, path: &[V2], h0: i32, h1: i32, class: &Class) -> Result<(Vec<V2>, Profile), String> {
+    let pts = line::centreline(path, class.radius);
+    let prof = line::profile(s, &pts, h0 as f64, h1 as f64, class.grade, class.window)?;
     Ok((pts, prof))
 }
 
@@ -319,103 +332,109 @@ impl StopKind {
     }
 }
 
-/// How much longer the high-speed line may get by running through its stations.
-const DETOUR: f64 = 1.2;
 /// Blocks along a high-speed line from one of its stations to the next.
 const STOP_EVERY: f64 = 1600.0;
 
 /// The high-speed line from `from` to `to`, kept out of `boxes`, in legs between stations on the
 /// way: every `STOP_EVERY` blocks along it in turn an overtaking station and a crossover station.
-/// They need straights the line routed in one piece rarely has, so they are placed along that
-/// line first, each on dry level ground, and the line is routed through them; one with no way to
-/// it, or that would make a long detour, is left out.
+/// The line is routed once; each station takes one of its straights near where it is due, long
+/// enough for the station and for the curves either side, on dry ground near the line's height
+/// there. The legs between are the routed line cut at the stations, so the line keeps its course.
 fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec<String>) -> Result<(Vec<(Vec<V2>, Profile)>, Vec<Stop>), String> {
-    let outside = |boxes: &[[f64; 4]], x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
-    let blocked = |x: f64, z: f64| outside(boxes, x, z);
-    let whole = course(s, from, to, &FAST, &blocked)?;
-    let pts = &whole.0;
-    let n = pts.len();
-    let count = (n as f64 / STOP_EVERY).floor() as usize;
-    if count == 0 {
-        return Ok((vec![whole], Vec::new()));
+    let blocked = |x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
+    let path = path_of(s, from, to, &FAST, &blocked)?;
+    let whole = shape(s, &path, from.2, to.2, &FAST)?;
+    // The straights of the path: first and last point of each, and how far along the path its
+    // middle lies.
+    let mut along = vec![0.0];
+    for w in path.windows(2) {
+        along.push(along.last().unwrap() + w[1].sub(w[0]).len());
     }
-    let tan = tangents(pts);
-    let mut more = boxes.to_vec();
-    let mut stops: Vec<Stop> = Vec::new();
-    let mut legs: Vec<(Vec<V2>, Profile)> = Vec::new();
-    let mut length = 0usize;
+    let length = *along.last().unwrap();
+    let mut straights: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for i in 1..path.len() {
+        let same = i + 1 < path.len() && path[i + 1].sub(path[i]).sub(path[i].sub(path[i - 1])).len() < 1e-6;
+        if !same {
+            straights.push((start, i));
+            start = i;
+        }
+    }
+    let count = (length / STOP_EVERY).floor() as usize;
+    let mut stops: Vec<(Stop, usize, usize)> = Vec::new();
     for j in 1..=count {
-        let kind = if j % 2 == 1 { StopKind::Overtaking } else { StopKind::Crossover };
-        let half = match kind {
-            StopKind::Overtaking => station::OVERTAKING_HALF,
-            StopKind::Crossover => station::CROSSOVER_HALF,
-        };
-        let target = n * j / (count + 1);
-        let reach = n / (2 * (count + 1));
-        let from_here = stops.last().map_or(from, |o: &Stop| (o.at.add(o.dir.scale(o.port)), o.dir, o.h));
-        let mut tried = 0;
+        let target = length * j as f64 / (count + 1) as f64;
+        let reach = length / (2 * (count + 1)) as f64;
+        let after = stops.last().map_or(0, |(_, _, front)| *front);
         let mut placed = None;
-        let mut no_ground = 0;
-        for i in (0..reach).step_by(48).flat_map(|k| [target + k, target.saturating_sub(k)]) {
-            let i = i.min(n - 1);
-            let heading = route::heading(tan[i]);
-            let step = V2::new(route::DIRS[heading].0 as f64, route::DIRS[heading].1 as f64).scale(CELL as f64);
-            let dir = step.norm();
-            let port = ((half + 32.0) / step.len()).ceil() * step.len();
-            let at = snap(pts[i]);
-            let Some(h) = overtaking_ground(s, at, dir, port, whole.1.y[i]) else {
-                no_ground += 1;
-                continue;
+        let mut why = "no straight long enough";
+        for kind in [if j % 2 == 1 { StopKind::Overtaking } else { StopKind::Crossover }, StopKind::Crossover] {
+            let half = match kind {
+                StopKind::Overtaking => station::OVERTAKING_HALF,
+                StopKind::Crossover => station::CROSSOVER_HALF,
             };
-            tried += 1;
-            if tried > 4 {
-                break;
+            let mut near: Vec<&(usize, usize)> = straights
+                .iter()
+                .filter(|(a, b)| *a >= after && ((along[*a] + along[*b]) / 2.0 - target).abs() <= reach)
+                .collect();
+            near.sort_by(|x, y| ((along[x.0] + along[x.1]) / 2.0 - target).abs().total_cmp(&((along[y.0] + along[y.1]) / 2.0 - target).abs()));
+            for &&(a, b) in &near {
+                let step = path[a + 1].sub(path[a]);
+                let port_steps = ((half + 32.0) / step.len()).ceil() as usize;
+                let bend_steps = (STOP_BEND / step.len()).ceil() as usize;
+                if b - a < 2 * (port_steps + bend_steps) {
+                    continue;
+                }
+                let k = (a + b) / 2;
+                let (at, dir, port) = (path[k], step.norm(), port_steps as f64 * step.len());
+                let near_pt = (0..whole.0.len()).min_by(|x, y| whole.0[*x].sub(at).len().total_cmp(&whole.0[*y].sub(at).len())).unwrap();
+                match overtaking_ground(s, at, dir, port, whole.1.y[near_pt]) {
+                    Some(h) => {
+                        placed = Some((Stop { kind, at, dir, h, port }, k - port_steps, k + port_steps));
+                        break;
+                    }
+                    None => why = "no dry ground near the line's height on its straights",
+                }
             }
-            let mut with = more.clone();
-            with.push(station::footprint_of(at, dir, port));
-            let blocked = |x: f64, z: f64| outside(&with, x, z);
-            let back = (at.sub(dir.scale(port)), dir.scale(-1.0), h);
-            if let Ok(leg) = course(s, from_here, back, &FAST, &blocked) {
-                placed = Some((Stop { kind, at, dir, h, port }, leg, with));
+            if placed.is_some() {
                 break;
             }
         }
         match placed {
-            Some((stop, leg, with)) => {
-                length += leg.0.len() + 2 * stop.port as usize;
-                notes.push(format!("{} at {:.0} {} {:.0}", stop.kind.name(), stop.at.x, stop.h, stop.at.z));
-                stops.push(stop);
-                legs.push(leg);
-                more = with;
-            }
-            None => notes.push(format!(
-                "no {} near {:.0} {:.0}: {no_ground} places off level ground, {} with no way to them",
-                kind.name(), pts[target].x, pts[target].z, tried.min(4)
-            )),
+            Some(found) => stops.push(found),
+            None => notes.push(format!("no station on the high-speed line near {:.0} blocks along: {why}", target)),
         }
     }
-    // On to the far end; where there is no way, the stations before it go one by one.
-    loop {
-        let from_here = stops.last().map_or(from, |o: &Stop| (o.at.add(o.dir.scale(o.port)), o.dir, o.h));
-        let blocked = |x: f64, z: f64| outside(&more, x, z);
-        match course(s, from_here, to, &FAST, &blocked) {
-            Ok(leg) if (length + leg.0.len()) as f64 <= DETOUR * n as f64 => {
-                legs.push(leg);
-                return Ok((legs, stops));
-            }
-            _ if !stops.is_empty() => {
-                // Without its stations rather than through them on a long detour.
-                notes.push("the high-speed line runs without its stations: through them it would make a long detour".to_string());
-                return Ok((vec![whole], Vec::new()));
-            }
+    // The legs: the path cut at the stations, each with its heights. A station whose leg has no
+    // heights that fit (too steep to reach it) is left out.
+    let mut legs = Vec::new();
+    let mut kept: Vec<Stop> = Vec::new();
+    let (mut from_idx, mut from_h) = (0, from.2);
+    for (stop, back, front) in stops {
+        match shape(s, &path[from_idx..=back], from_h, stop.h, &FAST) {
             Ok(leg) => {
                 legs.push(leg);
-                return Ok((legs, stops));
+                notes.push(format!("{} at {:.0} {} {:.0}", stop.kind.name(), stop.at.x, stop.h, stop.at.z));
+                (from_idx, from_h) = (front, stop.h);
+                kept.push(stop);
             }
-            Err(e) => return Err(e),
+            Err(e) => notes.push(format!("no {} at {:.0} {:.0}: {e}", stop.kind.name(), stop.at.x, stop.at.z)),
+        }
+    }
+    match shape(s, &path[from_idx..], from_h, to.2, &FAST) {
+        Ok(leg) => {
+            legs.push(leg);
+            Ok((legs, kept))
+        }
+        Err(e) => {
+            notes.push(format!("the high-speed line runs without its stations: {e}"));
+            Ok((vec![whole], Vec::new()))
         }
     }
 }
+
+/// How long a straight is beyond a station either way, at least, for the curves before and after.
+const STOP_BEND: f64 = 180.0;
 
 /// The height of an overtaking station at `at` along `dir`, on a line at `line` there, if the ground is dry and near
 /// enough out to `port` either way.
@@ -439,7 +458,7 @@ fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64, line: f64) -> Optio
         }
         u += 16.0;
     }
-    if wet * 4 > ground.len() {
+    if wet * 3 > ground.len() {
         if std::env::var("RAILGEN_DEBUG").is_ok() {
             eprintln!("stop at {:.0} {:.0}: wet {wet} of {}", at.x, at.z, ground.len());
         }
@@ -458,8 +477,8 @@ fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64, line: f64) -> Optio
 }
 
 /// How far an overtaking or crossover station may lie above the ground and below it.
-const STOP_FILL: f64 = 20.0;
-const STOP_CUT: f64 = 12.0;
+const STOP_FILL: f64 = 30.0;
+const STOP_CUT: f64 = 20.0;
 
 /// Where a line leaves a through station toward the far terminus.
 fn front_of(site: &Site) -> End {
