@@ -15,11 +15,12 @@ use std::path::Path;
 
 pub const FILE_NAME: &str = "rail_catenary.json";
 
-/// Longest span between two masts: 60 to 80 m on a straight in life, at a quarter scale; the
+/// Longest span between two masts: 60 to 65 m on a high-speed line in life (measured on the SFS
+/// Mannheim–Stuttgart, median 58 m; Re 250 and Re 330 allow 65), at a quarter scale; the
 /// mod's own wire coil allows 50.
-const SPAN: f64 = 40.0;
+const SPAN: f64 = 16.0;
 /// Shortest span, in tight curves.
-const SPAN_MIN: f64 = 16.0;
+const SPAN_MIN: f64 = 8.0;
 /// How far the straight wire may leave the track's middle between two masts in a curve: the
 /// pantograph reaches 1.25 blocks to either side.
 const SAG: f64 = 0.6;
@@ -194,13 +195,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_straight_track_gets_masts_a_span_apart_and_a_wire_between_each() {
+    fn a_straight_track_gets_masts_at_most_a_span_apart_and_a_wire_between_each() {
         let mut net = Net::default();
         let (a, b) = (net.id(), net.id());
         net.track(vec![], vec![[0.5, 64.0, 0.5], [200.5, 64.0, 0.5]], a, b);
         let c = plan(&net);
-        assert_eq!(c.arms.len(), 6, "masts at 0, 40, 80, 120, 160, 200");
-        assert_eq!(c.spans.len(), 5);
+        // At most a span apart, the last mast at the track's end.
+        let xs: Vec<i32> = c.arms.iter().map(|a| a.pos[0]).collect();
+        assert!(xs.windows(2).all(|w| w[1] - w[0] <= SPAN as i32), "{xs:?}");
+        assert_eq!(*xs.last().unwrap(), 200);
+        assert_eq!(c.spans.len(), c.arms.len() - 1);
         // Along +x the right is +z: the masts there, the arms pointing back to the track (north).
         assert!(c.arms.iter().all(|arm| arm.pos[2] == 2 && arm.yaw16 == 8), "{:?}", c.arms.iter().map(|a| (a.pos, a.yaw16)).collect::<Vec<_>>());
         assert!(c.arms.windows(2).all(|w| w[0].stagger != w[1].stagger), "the zigzag alternates");
