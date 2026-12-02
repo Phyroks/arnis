@@ -31,6 +31,44 @@ pub struct Feature {
     pub way: u64,
 }
 
+/// The two German signal systems a line or station can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    /// Ks: one screen is main and distant signal. New lines and big stations.
+    Ks,
+    /// H/V: main signals (Hp) and distant signals (Vr) of their own. Older lines.
+    Hv,
+}
+
+#[derive(Clone, Copy)]
+pub enum Role<'a> {
+    /// A main signal, with its function: entry, exit, block.
+    Main(&'a str),
+    /// A main signal that also announces the next one.
+    Combined(&'a str),
+    /// A distant signal on its own, a braking distance before a main signal.
+    Distant,
+    /// A dwarf shunting signal (Sperrsignal), where stabling tracks join running lines.
+    Shunting,
+}
+
+#[derive(Clone, Copy)]
+pub struct Signal<'a> {
+    pub system: System,
+    pub role: Role<'a>,
+    pub name: &'a str,
+    /// A speed indicator (Zs 3) on its mast, in km/h.
+    pub speed: Option<u32>,
+    /// On a signal bridge over the tracks instead of a mast beside its track.
+    pub bridge: bool,
+}
+
+impl<'a> Signal<'a> {
+    pub fn new(system: System, role: Role<'a>, name: &'a str) -> Self {
+        Self { system, role, name, speed: None, bridge: false }
+    }
+}
+
 pub struct Station {
     pub id: u64,
     pub at: V2,
@@ -89,17 +127,58 @@ impl Net {
         self.features.push(Feature { id, pos, tags, way });
     }
 
-    /// A main signal for trains running the way the track is drawn, or against it.
-    pub fn signal(&mut self, track: usize, pos: [f64; 3], backward: bool, function: &str, name: &str) {
-        let tags = tags(&[
+    /// A signal for trains running the way the track is drawn, or against it, tagged as
+    /// OpenRailwayMap tags German signals.
+    pub fn signal(&mut self, track: usize, pos: [f64; 3], backward: bool, signal: Signal) {
+        let mut t = tags(&[
             ("railway", "signal"),
-            ("railway:signal:main", "DE-ESO:ks"),
-            ("railway:signal:main:function", function),
             ("railway:signal:direction", if backward { "backward" } else { "forward" }),
-            ("railway:signal:position", "right"),
-            ("ref", name),
+            ("railway:signal:position", if signal.bridge { "bridge" } else { "right" }),
+            ("ref", signal.name),
         ]);
-        self.feature(track, pos, tags);
+        let ks = signal.system == System::Ks;
+        let main = |t: &mut Tags, function: &str| {
+            t.extend(tags(&[
+                ("railway:signal:main", if ks { "DE-ESO:ks" } else { "DE-ESO:hp" }),
+                ("railway:signal:main:form", "light"),
+                ("railway:signal:main:function", function),
+            ]));
+        };
+        let distant = |t: &mut Tags| {
+            t.extend(tags(&[
+                ("railway:signal:distant", if ks { "DE-ESO:ks" } else { "DE-ESO:vr" }),
+                ("railway:signal:distant:form", "light"),
+            ]));
+        };
+        match signal.role {
+            Role::Main(function) => main(&mut t, function),
+            // Ks shows both on one screen; H/V hangs a distant signal under the main one.
+            Role::Combined(function) if ks => t.extend(tags(&[
+                ("railway:signal:combined", "DE-ESO:ks"),
+                ("railway:signal:combined:form", "light"),
+                ("railway:signal:combined:function", function),
+            ])),
+            Role::Combined(function) => {
+                main(&mut t, function);
+                distant(&mut t);
+            }
+            Role::Distant => distant(&mut t),
+            Role::Shunting => t.extend(tags(&[
+                ("railway:signal:minor", "DE-ESO:sh"),
+                ("railway:signal:minor:form", "light"),
+                ("railway:signal:minor:height", "dwarf"),
+                // The importer gives only main signals a Create signal unless told to.
+                ("create:signal", "yes"),
+            ])),
+        }
+        if let Some(speed) = signal.speed {
+            t.extend(tags(&[
+                ("railway:signal:speed_limit", "DE-ESO:zs3"),
+                ("railway:signal:speed_limit:form", "light"),
+                ("railway:signal:speed_limit:speed", &speed.to_string()),
+            ]));
+        }
+        self.feature(track, pos, t);
     }
 
     /// Where trains halt at a platform.

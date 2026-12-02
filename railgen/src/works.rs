@@ -14,8 +14,14 @@ pub const FILE_NAME: &str = "rail_works.json";
 
 /// How far from a line's middle its level bed reaches: two tracks and a shoulder.
 pub const BED: f64 = TRACK_SPACING / 2.0 + 3.1;
-/// Blocks an embankment runs out for each block it falls.
-const FILL_SLOPE: f64 = 1.5;
+/// Blocks an embankment runs out for each block it falls, at most and at least: slopes are
+/// steeper in one place and flatter in the next, as soil lies.
+const FILL_SLOPE: f64 = 2.0;
+const FILL_SLOPE_MIN: f64 = 1.2;
+/// The same for the sides of a cutting.
+const CUT_SLOPE: (f64, f64) = (0.8, 1.4);
+/// Over how many blocks a slope changes its steepness.
+const SLOPE_GRAIN: f64 = 14.0;
 /// Deepest a fill reaches for ground; under that it is no embankment.
 const FILL_DEPTH: i32 = 64;
 /// Bridge piers go down as far as there is no ground.
@@ -31,15 +37,36 @@ const WIDE_WATER: usize = 40;
 /// Shortest and longest bridge that crosses its water in one span under an arch.
 const TIED: (usize, usize) = (28, 72);
 /// Length and height of one field of a truss; trains pass under its top.
-const PANEL: usize = 7;
+const PANEL: usize = 8;
 /// How far from a bridge's middle parapets, trusses and arches stand, clear of the trains.
 const EDGE: f64 = BED - 0.3;
 
 pub const STONE: &str = "minecraft:stone";
 pub const GRAVEL: &str = "minecraft:gravel";
 pub const DIRT: &str = "minecraft:dirt";
-pub const GRASS: &str = "minecraft:grass_block";
 pub const AIR: &str = "minecraft:air";
+/// In place of a block on top of a fill or under a cut: whatever covers the ground there
+/// (grass, sand, snow, stone), so earthworks look like the land they lie in.
+pub const NATURAL: &str = "natural";
+const NATURAL_INDEX: usize = usize::MAX;
+
+/// Smooth noise from 0 to 1 that changes over about `grain` blocks.
+fn noise(x: i32, z: i32, grain: f64) -> f64 {
+    let corner = |ix: i64, iz: i64| {
+        let mut h = (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (iz as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 32;
+        (h % 1024) as f64 / 1023.0
+    };
+    let (fx, fz) = (x as f64 / grain, z as f64 / grain);
+    let (ix, iz) = (fx.floor() as i64, fz.floor() as i64);
+    let ease = |t: f64| t * t * (3.0 - 2.0 * t);
+    let (tx, tz) = (ease(fx - ix as f64), ease(fz - iz as f64));
+    let top = corner(ix, iz) * (1.0 - tx) + corner(ix + 1, iz) * tx;
+    let bottom = corner(ix, iz + 1) * (1.0 - tx) + corner(ix + 1, iz + 1) * tx;
+    top * (1.0 - tz) + bottom * tz
+}
 const MASONRY: &str = "minecraft:stone_bricks";
 const PARAPET: &str = "minecraft:stone_brick_wall";
 const DECK: &str = "minecraft:smooth_stone";
@@ -47,8 +74,22 @@ const GIRDER: &str = "minecraft:polished_andesite";
 const LIGHT: &str = "minecraft:sea_lantern";
 const CONCRETE: &str = "minecraft:white_concrete";
 const RAILING: &str = "minecraft:iron_bars";
-const STEEL: &str = "minecraft:red_terracotta";
+const STEEL: &str = "minecraft:red_nether_bricks";
+const STEEL_POST: &str = "minecraft:red_nether_brick_wall";
 const HANGER: &str = "minecraft:chain";
+
+const TUBE: &str = "minecraft:light_gray_concrete";
+const PORTAL_STONE: &str = "minecraft:smooth_sandstone";
+const WALKWAY: &str = "minecraft:smooth_stone";
+/// Length from which a tunnel is a concrete tube.
+const CONCRETE_TUNNEL: usize = 300;
+
+/// Clear height of a tunnel `off` from its middle: upright walls three blocks high, over them
+/// a round vault, as wide as the bed and nine blocks high at its crown.
+fn vault(off: f64) -> i32 {
+    let radius = BED + 0.4;
+    3 + ((radius * radius - off * off).max(0.0).sqrt() + 0.5).floor() as i32
+}
 
 /// What a bridge looks like, after what it crosses.
 #[derive(Clone, Copy, PartialEq)]
@@ -121,7 +162,7 @@ impl Design {
 
     /// What stands on the deck's edge at one block of the bridge, clear of the trains: a
     /// parapet, a truss, an arch. `part` is the block's place in its span, none on a pier.
-    fn edge(self, w: &mut Works, x: i32, z: i32, rail: i32, part: Option<(usize, usize)>) {
+    fn edge(self, w: &mut Works, x: i32, z: i32, rail: i32, part: Option<(usize, usize)>, ahead: V2) {
         let Some((s, len)) = part.filter(|_| matches!(self, Design::Truss | Design::Tied)) else {
             return w.set(x, z, rail, rail, self.parapet());
         };
@@ -130,13 +171,24 @@ impl Design {
             Design::Truss => {
                 let (top, field, t) = (rail + PANEL as i32, from_end / PANEL, (from_end % PANEL) as i32);
                 w.set(x, z, rail - 1, rail - 1, STEEL);
+                w.set(x, z, top, top, STEEL);
                 if t == 0 {
-                    w.set(x, z, rail, top, STEEL);
-                } else {
-                    // Diagonals rise in one field and fall in the next.
-                    let web = if field % 2 == 0 { t } else { PANEL as i32 - t };
-                    w.set(x, z, rail + web, rail + web, STEEL);
-                    w.set(x, z, top, top, STEEL);
+                    // Slender posts, and slender diagonals: a flight of steps each.
+                    w.set(x, z, rail, top - 1, STEEL_POST);
+                } else if t < PANEL as i32 {
+                    // Diagonals rise in one field and fall in the next, mirrored about the
+                    // span's middle; steps face the way they climb.
+                    let rising = field % 2 == 0;
+                    let web = if rising { t } else { PANEL as i32 - t };
+                    let up = if rising == (2 * s < len) { ahead } else { ahead.scale(-1.0) };
+                    let facing = match (up.x.abs() > up.z.abs(), up.x > 0.0, up.z > 0.0) {
+                        (true, true, _) => "east",
+                        (true, false, _) => "west",
+                        (false, _, true) => "south",
+                        (false, _, false) => "north",
+                    };
+                    let step = format!("minecraft:red_nether_brick_stairs[facing={facing}]");
+                    w.set(x, z, rail + web - 1, rail + web - 1, &step);
                 }
             }
             _ => {
@@ -202,6 +254,9 @@ pub struct Works {
 
 impl Works {
     fn block(&mut self, name: &str) -> usize {
+        if name == NATURAL {
+            return NATURAL_INDEX;
+        }
         if let Some(&i) = self.index.get(name) {
             return i;
         }
@@ -238,8 +293,11 @@ impl Works {
     /// The slope `out` blocks beside a bed at `rail`: an embankment where the ground is lower,
     /// the side of a cutting where it is higher.
     pub fn slope(&mut self, x: i32, z: i32, rail: i32, out: f64) {
-        self.fill(x, z, rail - 1 - (out / FILL_SLOPE).ceil() as i32, DIRT, GRASS, FILL_DEPTH);
-        self.cut(x, z, rail + out.floor() as i32, Some(GRASS));
+        let lie = noise(x, z, SLOPE_GRAIN);
+        let fill = FILL_SLOPE_MIN + (FILL_SLOPE - FILL_SLOPE_MIN) * lie;
+        let cut = CUT_SLOPE.0 + (CUT_SLOPE.1 - CUT_SLOPE.0) * lie;
+        self.fill(x, z, rail - 1 - (out / fill).ceil() as i32, DIRT, NATURAL, FILL_DEPTH);
+        self.cut(x, z, rail + (out / cut).floor() as i32, Some(NATURAL));
     }
 
     pub fn len(&self) -> usize {
@@ -251,13 +309,16 @@ impl Works {
         out.push_str("{\"format\":\"cor-rail-works\",\"version\":1,\"palette\":");
         out.push_str(&serde_json::to_string(&self.palette).map_err(std::io::Error::other)?);
         out.push_str(",\"ops\":[");
+        let index = |block: usize| if block == NATURAL_INDEX { -2 } else { block as i64 };
         for (i, op) in self.ops.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             let _ = match *op {
-                Op::Fill { x, z, top, block, cap, depth } => write!(out, "[\"f\",{x},{z},{top},{block},{cap},{depth}]"),
-                Op::Cut { x, z, floor, cap } => write!(out, "[\"c\",{x},{z},{floor},{}]", cap.map_or(-1, |c| c as i64)),
+                Op::Fill { x, z, top, block, cap, depth } => {
+                    write!(out, "[\"f\",{x},{z},{top},{block},{},{depth}]", index(cap))
+                }
+                Op::Cut { x, z, floor, cap } => write!(out, "[\"c\",{x},{z},{floor},{}]", cap.map_or(-1, index)),
                 Op::Set { x, z, y0, y1, block } => write!(out, "[\"s\",{x},{z},{y0},{y1},{block}]"),
             };
         }
@@ -345,25 +406,38 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile) {
                 w.set(x, z, rail - 1, rail - 1, DECK);
                 match bridges[&first].parts[i - first] {
                     Some((s, len)) => design.span(w, x, z, rail, s, len),
+                    // Under beams and trusses the piers are narrower than the deck.
+                    None if off > BED - 1.0 && !matches!(design, Design::Stone | Design::Concrete) => {
+                        w.set(x, z, rail - 2, rail - 2, GIRDER)
+                    }
                     None => w.fill(x, z, rail - 2, design.pier(), design.pier(), PIER_DEPTH),
                 }
             }
             Kind::Tunnel => {
-                let mouth = i - first < 2 || last - i < 2;
+                // Short tunnels are old ones, of masonry with a sandstone portal; long ones are
+                // concrete tubes. The portal is a ring around the mouth, two blocks thick.
+                let (lining, portal) =
+                    if last - first >= CONCRETE_TUNNEL { (TUBE, CONCRETE) } else { (MASONRY, PORTAL_STONE) };
+                let mouth = i - first < 3 || last - i < 3;
+                let (shell, ring) = (if mouth { portal } else { lining }, i32::from(mouth));
+                let side = vault(BED - 0.5);
                 if off <= BED {
-                    // The bore's roof is lower toward its sides.
-                    let room = if off <= BED - 3.0 { 8 } else if off <= BED - 1.0 { 7 } else { 6 };
+                    let room = vault(off);
                     w.set(x, z, rail - 2, rail - 2, STONE);
                     w.set(x, z, rail - 1, rail - 1, GRAVEL);
                     w.set(x, z, rail, rail + room - 1, AIR);
-                    w.set(x, z, rail + room, if mouth { rail + 9 } else { rail + room }, MASONRY);
+                    if off > BED - 1.0 {
+                        // The escape walkway beside the tracks, level with a carriage's step.
+                        w.set(x, z, rail, rail, WALKWAY);
+                    }
+                    w.set(x, z, rail + room, rail + room + ring, shell);
                 } else if off <= BED + 1.0 {
-                    w.set(x, z, rail - 1, if mouth { rail + 9 } else { rail + 7 }, MASONRY);
+                    w.set(x, z, rail - 1, rail + side + ring, shell);
                     if i % 12 == 0 && !mouth {
                         w.set(x, z, rail + 3, rail + 3, LIGHT);
                     }
-                } else if mouth {
-                    w.set(x, z, rail - 1, rail + 9, MASONRY);
+                } else if mouth && off <= BED + 2.0 {
+                    w.set(x, z, rail - 1, rail + side, shell);
                 }
             }
         }
@@ -382,9 +456,9 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile) {
                 let (i, (x, z)) = (first + k, at(first + k, side));
                 // A step across a corner takes the block between along.
                 if x != last.0 && z != last.1 {
-                    bridge.design.edge(w, last.0, z, rail_at(i), part);
+                    bridge.design.edge(w, last.0, z, rail_at(i), part, tan[i]);
                 }
-                bridge.design.edge(w, x, z, rail_at(i), part);
+                bridge.design.edge(w, x, z, rail_at(i), part, tan[i]);
                 last = (x, z);
             }
         }

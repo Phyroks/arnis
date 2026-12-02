@@ -66,11 +66,14 @@ fn run() -> Result<(), String> {
     for (name, x, y, z) in &summary.stations {
         println!("  {name} at {x} {y} {z}");
     }
-    for (i, (len, bridges, tunnels)) in summary.lines.iter().enumerate() {
+    for (name, len, bridges, tunnels) in &summary.lines {
         println!(
-            "line {} to {}: {len} blocks, {} bridge(s) of {} blocks, {} tunnel(s) of {} blocks",
-            summary.stations[i].0, summary.stations[i + 1].0, bridges.1, bridges.0, tunnels.1, tunnels.0
+            "{name}: {len} blocks, {} bridge(s) of {} blocks, {} tunnel(s) of {} blocks",
+            bridges.1, bridges.0, tunnels.1, tunnels.0
         );
+    }
+    for note in &summary.notes {
+        println!("note: {note}");
     }
     for (bridge, len, (x, y, z), [from, to]) in &summary.structures {
         let kind = if *bridge { "bridge" } else { "tunnel" };

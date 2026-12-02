@@ -136,8 +136,11 @@ pub fn route(
             let len = b.sub(a).len();
             let rise = (smooth[(jz * nx + jx) as usize] - smooth[(iz * nx + ix) as usize]).abs() as f64;
             let over = ((rise / len - c.grade) / c.grade).max(0.0);
+            // Water costs by its depth: a line crosses a river, and goes around a sea.
+            let depth = [b, mid].iter().map(|p| s.surface(p.x, p.z) - s.ground(p.x, p.z)).fold(0.0, f64::max);
             let wet = s.water(b.x, b.z) || s.water(mid.x, mid.z);
-            let mut cost = len * (1.0 + (1.5 * over).min(c.structure_cost) + if wet { c.water_cost } else { 0.0 });
+            let water = if wet { c.water_cost * (1.0 + (depth / 6.0).min(6.0)) } else { 0.0 };
+            let mut cost = len * (1.0 + (1.5 * over).min(c.structure_cost) + water);
             if turn != 0 {
                 cost += 0.3 * cell as f64;
             }

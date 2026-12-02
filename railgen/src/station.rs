@@ -6,7 +6,7 @@
 //! Platform tracks are numbered from the right, as from a station building on that side.
 
 use crate::geom::{block, V2};
-use crate::net::{tags, Net, Tags, TRACK_SPACING};
+use crate::net::{tags, Net, Role, Signal, System, Tags, TRACK_SPACING};
 use crate::works::Works;
 
 /// Half the distance between the two line tracks.
@@ -88,20 +88,25 @@ impl Frame {
 
     /// Levels the ground for `u0..=u1`, `v0..=v1` and slopes it to the terrain around.
     /// `platform` says which columns are raised to a platform.
-    fn ground(&self, w: &mut Works, u: (f64, f64), v: (f64, f64), platform: impl Fn(f64, f64) -> bool) {
-        let corners = [self.at(u.0, v.0), self.at(u.1, v.0), self.at(u.0, v.1), self.at(u.1, v.1)];
+    /// `level` is the whole width that is level here: beyond `v` another part of the station
+    /// levels it, and the slopes begin outside of it.
+    fn ground(&self, w: &mut Works, u: (f64, f64), v: (f64, f64), level: (f64, f64), platform: impl Fn(f64, f64) -> bool) {
+        let corners = [self.at(u.0, level.0), self.at(u.1, level.0), self.at(u.0, level.1), self.at(u.1, level.1)];
         let min = |i: usize| corners.iter().map(|c| c[i]).fold(f64::MAX, f64::min) - SLOPES;
         let max = |i: usize| corners.iter().map(|c| c[i]).fold(f64::MIN, f64::max) + SLOPES;
         for x in block(min(0))..=block(max(0)) {
             for z in block(min(2))..=block(max(2)) {
                 let p = V2::new(x as f64, z as f64).sub(self.origin);
                 let (pu, pv) = (p.dot(self.a), p.dot(self.r));
-                let out = (u.0 - pu).max(pu - u.1).max(v.0 - pv).max(pv - v.1);
+                let out = (u.0 - pu).max(pu - u.1).max(level.0 - pv).max(pv - level.1);
                 if out > SLOPES {
                     continue;
                 }
                 if out > 0.0 {
                     w.slope(x, z, self.h, out);
+                    continue;
+                }
+                if pv < v.0 || pv > v.1 {
                     continue;
                 }
                 w.bed(x, z, self.h);
@@ -134,7 +139,7 @@ fn between_tracks(v: f64) -> bool {
 /// A through station at lattice point `at`: the two line tracks run through the middle, an
 /// overtaking track branches off each to the right, and a platform lies between each pair.
 /// Returns the ports toward `-a` and toward `+a`.
-pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str) -> (Port, Port) {
+pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, system: System) -> (Port, Port) {
     let f = Frame::new(at, a, h);
     let half = PLATFORM / 2.0;
     let (throat, end) = (half + 4.0, half + 4.0 + SWITCH);
@@ -162,21 +167,29 @@ pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str) 
         pieces.extend(f.sway(u(throat), side * OUTER, u(end), side * HALF));
         let siding = net.chain(rail(&[("service", "siding"), ("railway:track_ref", refs[1])]), pieces, split, join)[2];
 
-        net.signal(main, f.at(u(-end - 8.0), side * HALF), false, "entry", &format!("{name} A"));
-        net.signal(main, f.at(u(half + 2.0), side * HALF), false, "exit", &format!("{name} N{}", refs[0]));
-        net.signal(siding, f.at(u(half + 2.0), side * OUTER), false, "exit", &format!("{name} N{}", refs[1]));
+        // Signals are named as on German plans: A and F the entry signals, N and P the exit signals by track.
+        let (entry, exit) = if side > 0.0 { ("A", "N") } else { ("F", "P") };
+        net.signal(main, f.at(u(-port + ENTRY_INSIDE), side * HALF), false, Signal::new(system, Role::Main("entry"), entry));
+        net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[0])));
+        net.signal(siding, f.at(u(half + 2.0), side * OUTER), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[1])));
         net.stop(main, f.at(0.0, side * HALF), name, refs[0]);
         net.stop(siding, f.at(0.0, side * OUTER), name, refs[1]);
     }
     net.station(at, name);
-    f.ground(w, (-port, port), (-OUTER - APRON, OUTER + APRON), |u, v| u.abs() <= half && between_tracks(v));
+    let wide = (-OUTER - APRON, OUTER + APRON);
+    f.ground(w, (-port, port), wide, wide, |u, v| u.abs() <= half && between_tracks(v));
     (back, front)
 }
 
 /// A terminus with its buffers at lattice point `at` and the line leaving toward `a`: four
 /// platform tracks, two crossovers so that every one of them is reached from the arriving track
 /// and reaches the departing one, and two stabling tracks beside the platforms.
-pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str) -> Port {
+///
+/// A terminus of two lines is two of these side by side, `TERMINUS_WIDTH` apart: its platform
+/// tracks are numbered from `first_ref`, and `beside` is where the other one lies (to the right
+/// positive, 0 for none).
+pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, first_ref: u32, beside: f64) -> Port {
+    let refs: Vec<String> = (0..4).map(|k| (first_ref + k).to_string()).collect();
     let f = Frame::new(at, a, h);
     let (stop, platform_end) = (2.0, 4.0 + PLATFORM);
     // Along the way out: the outer tracks join the inner ones, then a crossover for departures
@@ -191,14 +204,14 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str)
 
     let out_start = net.id();
     let out = net.track(
-        rail(&[("usage", "main"), ("railway:track_ref", "2")]),
+        rail(&[("usage", "main"), ("railway:track_ref", &refs[1])]),
         f.straight(stop, port_at, HALF),
         out_start,
         port.out_id,
     );
     let in_end = net.id();
     let inn = net.track(
-        rail(&[("usage", "main"), ("railway:track_ref", "3")]),
+        rail(&[("usage", "main"), ("railway:track_ref", &refs[2])]),
         f.straight(port_at, stop, -HALF),
         port.in_id,
         in_end,
@@ -211,11 +224,11 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str)
     let mut pieces = vec![f.straight(stop, fan.0, OUTER)];
     pieces.extend(f.sway(fan.0, OUTER, fan.1, HALF));
     let end = net.id();
-    let outer_out = net.chain(rail(&[("service", "siding"), ("railway:track_ref", "1")]), pieces, end, fan_out)[0];
+    let outer_out = net.chain(rail(&[("service", "siding"), ("railway:track_ref", &refs[0])]), pieces, end, fan_out)[0];
     let mut pieces = f.sway(fan.1, -HALF, fan.0, -OUTER);
     pieces.push(f.straight(fan.0, stop, -OUTER));
     let end = net.id();
-    let outer_in = net.chain(rail(&[("service", "siding"), ("railway:track_ref", "4")]), pieces, fan_in, end)[2];
+    let outer_in = net.chain(rail(&[("service", "siding"), ("railway:track_ref", &refs[3])]), pieces, fan_in, end)[2];
 
     // Crossovers, each drawn the way trains take it.
     for (from, to) in [(leave.0, leave.1), (arrive.1, arrive.0)] {
@@ -239,24 +252,37 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str)
     let mut pieces = vec![f.straight(platform_end + 4.0, yard_start - 4.0 - SWITCH, yard2_v)];
     pieces.extend(f.sway(yard_start - 4.0 - SWITCH, yard2_v, yard_start - 4.0, yard_v));
     let end = net.id();
-    net.chain(rail(&[("service", "yard")]), pieces, end, branch);
+    let yard2 = net.chain(rail(&[("service", "yard")]), pieces, end, branch)[0];
+    // Shunting signals where the stabling tracks lead out toward the running lines.
+    net.signal(yard, f.at(yard_start - 12.0, yard_v), false, Signal::new(System::Ks, Role::Shunting, &format!("{}X", refs[0])));
+    net.signal(yard2, f.at(yard_start - 12.0 - SWITCH, yard2_v), false, Signal::new(System::Ks, Role::Shunting, &format!("{}Y", refs[0])));
 
     // Platform tracks carry trains both ways: a signal for each way at the platform's end.
     for (track, v, platform, outward) in
-        [(outer_out, OUTER, "1", true), (out, HALF, "2", true), (inn, -HALF, "3", false), (outer_in, -OUTER, "4", false)]
+        [(outer_out, OUTER, &refs[0], true), (out, HALF, &refs[1], true), (inn, -HALF, &refs[2], false), (outer_in, -OUTER, &refs[3], false)]
     {
         for departing in [true, false] {
             // "Backward" is against the way the track is drawn.
             let function = if departing { "exit" } else { "entry" };
-            net.signal(track, f.at(platform_end + 2.0, v), departing != outward, function, &format!("{name} {platform}"));
+            // On one signal bridge across all four tracks.
+            let sign_name = format!("{}{platform}", if departing { "N" } else { "ZU" });
+            let sign = Signal { bridge: true, ..Signal::new(System::Ks, Role::Main(function), &sign_name) };
+            net.signal(track, f.at(platform_end + 2.0, v), departing != outward, sign);
         }
         net.stop(track, f.at(stop + PLATFORM / 2.0, v), name, platform);
     }
-    net.signal(out, f.at(yard_join + 8.0, HALF), false, "exit", &format!("{name} N"));
-    net.signal(inn, f.at(yard_join + 8.0, -HALF), false, "entry", &format!("{name} A"));
-    net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
+    net.signal(out, f.at(yard_join + 8.0, HALF), false, Signal::new(System::Ks, Role::Main("exit"), &format!("ZA{}", refs[0])));
+    // Every train into a terminus takes a turnout or stops at the buffers: 40 from here.
+    let entry_name = format!("A{}", refs[0]);
+    let entry = Signal { speed: Some(40), ..Signal::new(System::Ks, Role::Main("entry"), &entry_name) };
+    net.signal(inn, f.at(port_at - ENTRY_INSIDE, -HALF), false, entry);
+    if first_ref == 1 {
+        net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
+    }
+    let wide = (-OUTER - APRON, TERMINUS_WIDTH - OUTER - APRON);
+    let level = (wide.0 + beside.min(0.0), wide.1 + beside.max(0.0));
 
-    f.ground(w, (-12.0, port_at), (-OUTER - APRON, yard2_v + APRON), |u, v| {
+    f.ground(w, (-12.0, port_at), wide, level, |u, v| {
         // Two platforms between the tracks and one across their ends.
         (u >= 4.0 && u <= platform_end && between_tracks(v)) || (u < stop - GAP + 0.5 && u >= -10.0 && v.abs() <= OUTER + 3.0)
     });
@@ -283,3 +309,8 @@ pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
 /// Distance from a through station's middle to its ports, and from a terminus' buffers to its.
 pub const THROUGH_PORT: f64 = PLATFORM / 2.0 + 4.0 + SWITCH + 20.0;
 pub const TERMINUS_PORT: f64 = 256.0;
+/// How far inside its port a station's entry signal stands.
+pub const ENTRY_INSIDE: f64 = 12.0;
+/// Width of a terminus' level ground, and so the distance between two side by side: a multiple of
+/// the lattice lines are routed on, with room beside the stabling tracks.
+pub const TERMINUS_WIDTH: f64 = 64.0;
