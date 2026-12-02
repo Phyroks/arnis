@@ -18,8 +18,8 @@ mod works;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: railgen <world folder> [--stations N] [--spacing BLOCKS]
-       railgen --demo <folder> [--stations N] [--spacing BLOCKS]
+const USAGE: &str = "usage: railgen <world folder> [--stations N] [--branches N] [--spacing BLOCKS]
+       railgen --demo <folder> [--stations N] [--branches N] [--spacing BLOCKS]
 
 Reads rail_survey.json from the world folder (written by /cor survey) and writes
 rail_works.json and create_rails.json into it. --demo plans on made-up hills instead
@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut dir = None;
     let mut demo = false;
-    let mut options = plan::Options { stations: 3, spacing: 900.0 };
+    let mut options = plan::Options { stations: 3, spacing: 900.0, branches: 0 };
     while let Some(arg) = args.next() {
         let mut number = |what: &str| -> Result<f64, String> {
             args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).ok_or(format!("{what} needs a number\n\n{USAGE}"))
@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
             "--demo" => demo = true,
             "--stations" => options.stations = number("--stations")? as usize,
             "--spacing" => options.spacing = number("--spacing")?,
+            "--branches" => options.branches = number("--branches")? as usize,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());

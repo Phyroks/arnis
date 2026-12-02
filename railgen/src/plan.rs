@@ -41,6 +41,9 @@ pub struct Options {
     pub stations: usize,
     /// Least distance between two stations.
     pub spacing: f64,
+    /// Places beyond the stations of the main network that get a branch line each, ending there:
+    /// the main network is the same with them or without.
+    pub branches: usize,
 }
 
 pub struct Summary {
@@ -533,7 +536,10 @@ fn note_line(summary: &mut Summary, name: String, pts: &[V2], prof: &Profile) {
 }
 
 pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
-    let found = sites(s, o);
+    // The sites are taken flattest first, each kept apart from those before: the first ones are
+    // the same however many are asked for, so the extra ones leave the main network as it is.
+    let mut found = sites(s, &Options { stations: o.stations + o.branches, ..*o });
+    let extra = found.split_off(o.stations.min(found.len()));
     if found.len() < 2 {
         return Err(format!(
             "found only {} place(s) level and dry enough for a station; survey a wider area or lower the spacing",
@@ -610,7 +616,11 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     // beyond a terminus, or close to the high-speed line, gets a branch line instead, as does one
     // a local line finds no way to.
     let mut sides: [Vec<Site>; 2] = [Vec::new(), Vec::new()];
-    let mut spare: Vec<Site> = Vec::new();
+    let mut spare: Vec<Site> = extra
+        .into_iter()
+        .enumerate()
+        .map(|(j, site)| Site { name: NAMES[(last + 1 + j) % NAMES.len()], ..site })
+        .collect();
     for site in middle {
         let t = site.at.sub(termini[0].0).dot(chord) / chord.dot(chord);
         if !(BETWEEN..=1.0 - BETWEEN).contains(&t) {
@@ -761,12 +771,13 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             .enumerate()
             .flat_map(|(l, (_, stations, _))| (0..stations.len()).map(move |i| Junction::Through(l, i)))
             .chain((0..2).flat_map(|k| (0..BRANCH_HALVES.len()).map(move |n| Junction::Terminus(k, n))))
-            .filter(|j| !branches.iter().any(|b| b.junction == *j))
+            // A through station takes a branch at each end, a terminus one at each of its branch halves.
+            .filter(|j| matches!(j, Junction::Through(..)) || !branches.iter().any(|b| b.junction == *j))
             .collect();
         junctions.sort_by(|a, b| junction_at(*a).sub(site.at).len().total_cmp(&junction_at(*b).sub(site.at).len()));
         let mut joined = false;
         let mut why = Vec::new();
-        for junction in junctions.into_iter().take(4) {
+        for junction in junctions.into_iter().take(6) {
             let double = matches!(junction, Junction::Terminus(..));
             let (name, end, from) = match junction {
                 Junction::Through(l, i) => {
@@ -781,6 +792,9 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                     (hbf(k), 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::TERMINUS_PORT)), out, h))
                 }
             };
+            if branches.iter().any(|b| b.junction == junction && b.end == end) {
+                continue;
+            }
             if junction_at(junction).sub(site.at).len() > BRANCH_REACH {
                 why.push(format!("{name} and the others are more than {BRANCH_REACH} away"));
                 break;
@@ -969,7 +983,7 @@ struct Branch {
 /// to enter it.
 const SHARP: f64 = 0.3;
 /// How far a station may lie from the one its branch line leaves.
-const BRANCH_REACH: f64 = 3500.0;
+const BRANCH_REACH: f64 = 4500.0;
 /// The part of the way between the termini near either end that stations of a local line keep
 /// out of: a station there would make the line double back.
 const BETWEEN: f64 = 0.12;
@@ -1002,7 +1016,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn demo() -> (Net, Works, Summary) {
-        plan(&Survey::synthetic(4096, 8), &Options { stations: 3, spacing: 900.0 }).expect("a network")
+        plan(&Survey::synthetic(4096, 8), &Options { stations: 3, spacing: 900.0, branches: 0 }).expect("a network")
     }
 
     #[test]
