@@ -14,6 +14,8 @@ pub const FILE_NAME: &str = "rail_works.json";
 
 /// How far from a line's middle its level bed reaches: two tracks and a shoulder.
 pub const BED: f64 = TRACK_SPACING / 2.0 + 3.1;
+/// How far from a track's middle its ballast reaches where it has a bed of its own.
+const BALLAST: f64 = 2.6;
 /// Blocks an embankment runs out for each block it falls, at most and at least: slopes are
 /// steeper in one place and flatter in the next, as soil lies.
 const FILL_SLOPE: f64 = 2.0;
@@ -343,6 +345,30 @@ impl Works {
     }
 }
 
+/// Ballast under a track along `pts` (x, rail height, z) that lies on ground levelled without
+/// it: in a station, where only the tracks have a bed.
+pub fn ballast(w: &mut Works, pts: &[[f64; 3]]) {
+    let mut done = std::collections::HashSet::new();
+    for pair in pts.windows(2) {
+        let (a, b) = (V2::new(pair[0][0], pair[0][2]), V2::new(pair[1][0], pair[1][2]));
+        let steps = (b.sub(a).len() * 2.0).ceil().max(1.0) as usize;
+        for k in 0..=steps {
+            let p = a.add(b.sub(a).scale(k as f64 / steps as f64));
+            let rail = pair[0][1].round() as i32;
+            for dx in -3..=3 {
+                for dz in -3..=3 {
+                    let (x, z) = (block(p.x) + dx, block(p.z) + dz);
+                    let near = V2::new(x as f64, z as f64).sub(p).len() <= BALLAST;
+                    if near && done.insert((x, z)) {
+                        w.set(x, z, rail - 2, rail - 2, STONE);
+                        w.set(x, z, rail - 1, rail - 1, GRAVEL);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Everything a double-track line along `pts` (a block apart) with heights `prof` stands on.
 ///
 /// `barrier` says for each point whether the line has noise barriers there.
@@ -371,8 +397,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
     let mut columns: HashMap<(i32, i32), (f64, usize)> = HashMap::new();
     for i in 0..n {
         let across = tan[i].right();
-        // Tracks at half blocks land a half up (geom::block), so the line's middle does too.
-        let mid = pts[i].add(V2::new(0.5, 0.5));
+        let mid = pts[i];
         let mut v = -reach[i];
         while v <= reach[i] {
             let q = mid.add(across.scale(v));
@@ -465,7 +490,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
     // truss's diagonal or an arch has no gaps.
     for (&first, bridge) in &bridges {
         let at = |i: usize, v: f64| {
-            let q = pts[i].add(V2::new(0.5, 0.5)).add(tan[i].right().scale(v));
+            let q = pts[i].add(tan[i].right().scale(v));
             (block(q.x), block(q.z))
         };
         for side in [-EDGE, EDGE] {
@@ -519,7 +544,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
 /// on them has no gaps.
 fn beside(pts: &[V2], tan: &[V2], a: usize, b: usize, v: f64) -> Vec<(i32, i32, usize)> {
     let at = |i: usize| {
-        let q = pts[i].add(V2::new(0.5, 0.5)).add(tan[i].right().scale(v));
+        let q = pts[i].add(tan[i].right().scale(v));
         (block(q.x), block(q.z))
     };
     let mut out = Vec::new();

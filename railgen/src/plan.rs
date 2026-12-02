@@ -448,6 +448,10 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
         summary.stations.push((name(i), site.at.x as i32, site.h, site.at.z as i32));
     }
 
+    // So far every track is a station's: they lie on levelled ground and get their ballast here.
+    for track in &net.tracks {
+        works::ballast(&mut w, &track.pts);
+    }
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
     // Where the local line may not go: along the high-speed line.
     let mut taken = std::collections::HashSet::new();

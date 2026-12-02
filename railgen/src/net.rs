@@ -7,8 +7,11 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub const FILE_NAME: &str = "create_rails.json";
-/// Distance between the middles of two tracks of a line, in blocks.
-pub const TRACK_SPACING: f64 = 5.0;
+/// Distance between the middles of two tracks of a line, in blocks: two trains three blocks wide
+/// pass with three blocks between them, and a signal mast between the tracks stands a block clear
+/// of both (the user's rule, 2026-12-02). Even, so both tracks lie in block columns about a middle
+/// on the lattice.
+pub const TRACK_SPACING: f64 = 6.0;
 
 pub type Tags = Vec<(&'static str, String)>;
 

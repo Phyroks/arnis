@@ -2,7 +2,7 @@
 //! trains only on track along an axis.
 //!
 //! Tracks are placed in the station's own frame: `u` along the axis, `v` to the right of it.
-//! Trains keep to the right, so of two line tracks the one at `v = +2.5` runs toward `+u`.
+//! Trains keep to the right, so of two line tracks the one at `v = +3` runs toward `+u`.
 //! Platform tracks are numbered from the right, as from a station building on that side.
 
 use crate::geom::{block, V2};
@@ -20,7 +20,9 @@ const GAP: f64 = 2.0;
 /// Length of a platform, in blocks.
 pub const PLATFORM: f64 = 96.0;
 /// Length over which a track moves sideways to the next one.
-const SWITCH: f64 = 40.0;
+const SWITCH: f64 = 48.0;
+/// Length of a crossover between the two line tracks.
+const CROSSOVER: f64 = 36.0;
 /// How far beside its outermost track a station's ground is level.
 const APRON: f64 = 5.0;
 /// How far around a station its ground is sloped to meet the terrain.
@@ -49,11 +51,9 @@ struct Frame {
 }
 
 impl Frame {
-    /// A frame at lattice point `at`. Its middle lies half a block to the side, so that tracks
-    /// at half blocks of `v` lie exactly in a block column.
+    /// A frame at lattice point `at`: tracks at whole blocks of `v` lie in a block column.
     fn new(at: V2, a: V2, h: i32) -> Self {
-        let r = a.right();
-        Self { origin: at.add(V2::new(0.5 * r.x.abs(), 0.5 * r.z.abs())), a, r, h }
+        Self { origin: at, a, r: a.right(), h }
     }
 
     fn at(&self, u: f64, v: f64) -> [f64; 3] {
@@ -109,7 +109,8 @@ impl Frame {
                 if pv < v.0 || pv > v.1 {
                     continue;
                 }
-                w.bed(x, z, self.h);
+                // Level ground with the land's own cover; ballast follows under the tracks alone.
+                w.slope(x, z, self.h, 0.0);
                 if platform(pu, pv) {
                     // Its top a block over the rail's, level with a carriage floor.
                     w.set(x, z, self.h, self.h, PLATFORM_BODY);
@@ -195,8 +196,8 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
     // Along the way out: the outer tracks join the inner ones, then a crossover for departures
     // from the arriving side, then one for arrivals to the departing side.
     let fan = (platform_end + 4.0, platform_end + 4.0 + SWITCH);
-    let leave = (fan.1 + 8.0, fan.1 + 8.0 + 32.0);
-    let arrive = (leave.1 + 8.0, leave.1 + 8.0 + 32.0);
+    let leave = (fan.1 + 8.0, fan.1 + 8.0 + CROSSOVER);
+    let arrive = (leave.1 + 8.0, leave.1 + 8.0 + CROSSOVER);
     let yard_join = arrive.1 + 12.0;
     let port_at = TERMINUS_PORT;
     let port = Port { pos: at.add(a.scale(port_at)), dir: a, h, out_id: net.id(), in_id: net.id() };
@@ -306,14 +307,16 @@ pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
     ]
 }
 
-/// Distance from a through station's middle to its ports, and from a terminus' buffers to its.
-pub const THROUGH_PORT: f64 = PLATFORM / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + ENTRY_TO_SWITCH;
+/// Distance from a through station's middle to its ports, and from a terminus' buffers to its:
+/// multiples of the lattice lines are routed on.
+pub const THROUGH_PORT: f64 = 208.0;
 pub const TERMINUS_PORT: f64 = 336.0;
 /// How far inside its port a station's entry signal stands.
 pub const ENTRY_INSIDE: f64 = 12.0;
 /// From an entry signal to the first switch behind it. On German lines a median 370 m (measured on
 /// OpenStreetMap, lines 5919 and 6340); the map is built at about a quarter of that.
-const ENTRY_TO_SWITCH: f64 = 88.0;
+const ENTRY_TO_SWITCH: f64 = THROUGH_PORT - ENTRY_INSIDE - (PLATFORM / 2.0 + 4.0 + SWITCH);
+const _: () = assert!(ENTRY_TO_SWITCH >= 80.0 && ENTRY_TO_SWITCH <= 110.0);
 /// Width of a terminus' level ground, and so the distance between two side by side: a multiple of
 /// the lattice lines are routed on, with room beside the stabling tracks.
 pub const TERMINUS_WIDTH: f64 = 64.0;
