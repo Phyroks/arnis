@@ -19,6 +19,8 @@ const OUTER: f64 = HALF + 6.0 + 2.0 * GAP;
 const GAP: f64 = 2.0;
 /// Length of a platform, in blocks.
 pub const PLATFORM: f64 = 96.0;
+/// How far short of a platform's end, or of the buffers, the head of a train stops.
+const HEAD_CLEAR: f64 = 6.0;
 /// Length over which a track moves sideways to the next one.
 const SWITCH: f64 = 48.0;
 /// Length of a crossover between the two line tracks.
@@ -209,8 +211,9 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
         net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, main_role("exit"), &main_exit));
         net.signal(siding, f.at(u(half + 2.0), side * outer), false, Signal::new(system, main_role("exit"), &siding_exit));
         if platforms {
-            net.stop(main, f.at(0.0, side * HALF), false, name, refs[0]);
-            net.stop(siding, f.at(0.0, side * outer), false, name, refs[1]);
+            // Where the head of the train stops (Ne 5): near the platform's far end, so the train stands along it.
+            net.stop(main, f.at(u(half - HEAD_CLEAR), side * HALF), false, name, refs[0]);
+            net.stop(siding, f.at(u(half - HEAD_CLEAR), side * outer), false, name, refs[1]);
         }
     }
     if platforms {
@@ -310,7 +313,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
             net.signal(track, f.at(platform_end + 2.0, v), departing != outward, sign);
         }
         // Trains arrive running toward the buffers.
-        net.stop(track, f.at(stop + PLATFORM / 2.0, v), outward, name, platform);
+        net.stop(track, f.at(stop + HEAD_CLEAR, v), outward, name, platform);
     }
     net.signal(out, f.at(yard_join + 8.0, HALF), false, Signal::new(System::Ks, Role::Main("exit"), &format!("ZA{}", refs[0])));
     // Every train into a terminus takes a turnout or stops at the buffers: 40 from here.
