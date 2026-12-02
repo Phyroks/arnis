@@ -29,9 +29,12 @@ const MAST: f64 = 2.7;
 /// The cantilever block over the rail, and the contact wire below it.
 const ARM_HEIGHT: i32 = 6;
 const WIRE_BELOW: f64 = 0.6;
-/// Least distance of a mast from any other track's middle, and from a signal.
+/// Least distance of a mast from any other track's middle.
 const CLEAR: f64 = 2.6;
-const SIGNAL_CLEAR: f64 = 2.5;
+/// Least distance of a mast from a signal's mast or a board's post: two blocks.
+const SIGNAL_CLEAR: f64 = 2.0;
+/// How far right of its track a signal or board stands, as Create Managed Railways sets it.
+const SIGNAL_OUT: f64 = 3.0;
 
 struct Arm {
     /// The cantilever block; the mast stands in the block behind it, away from the track.
@@ -59,12 +62,28 @@ pub fn plan(net: &Net) -> Catenary {
             near.entry(((p[0] / 8.0).floor() as i32, (p[2] / 8.0).floor() as i32)).or_default().push((k, V2::new(p[0], p[2])));
         }
     }
-    let signals: Vec<V2> = net
-        .features
-        .iter()
-        .filter(|f| f.tags.iter().any(|(k, v)| *k == "railway" && v == "signal"))
-        .map(|f| V2::new(f.pos[0], f.pos[2]))
-        .collect();
+    // Where each signal and board stands: its feature lies on the track, the mast or post three
+    // blocks right of the way of travel (left, or on a bridge, both sides).
+    let mut signals: Vec<V2> = Vec::new();
+    for f in &net.features {
+        let tag = |key: &str| f.tags.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        if tag("railway") != Some("signal") {
+            continue;
+        }
+        let here = V2::new(f.pos[0], f.pos[2]);
+        let Some(track) = net.tracks.iter().find(|t| t.id == f.way) else { continue };
+        let ahead = heading(&track.pts, &f.pos);
+        let ahead = if tag("railway:signal:direction") == Some("backward") { ahead.scale(-1.0) } else { ahead };
+        let sides: &[f64] = match tag("railway:signal:position") {
+            Some("in_track") => &[0.0],
+            Some("left") => &[-1.0],
+            Some("bridge") => &[1.0, -1.0],
+            _ => &[1.0],
+        };
+        for side in sides {
+            signals.push(here.add(ahead.right().scale(side * SIGNAL_OUT)));
+        }
+    }
     let free = |own: usize, p: V2| {
         let (cx, cz) = ((p.x / 8.0).floor() as i32, (p.z / 8.0).floor() as i32);
         let tracks_clear = (cx - 1..=cx + 1)
@@ -151,6 +170,25 @@ fn next(pts: &[[f64; 3]], i: usize) -> usize {
 }
 
 /// The track's points a block apart.
+/// The way a track is drawn at the point nearest to `p`, flat.
+fn heading(pts: &[[f64; 3]], p: &[f64; 3]) -> V2 {
+    let at = V2::new(p[0], p[2]);
+    let mut best = (f64::MAX, V2::new(1.0, 0.0));
+    for w in pts.windows(2) {
+        let (a, b) = (V2::new(w[0][0], w[0][2]), V2::new(w[1][0], w[1][2]));
+        let d = b.sub(a);
+        if d.len() < 1e-9 {
+            continue;
+        }
+        let t = (at.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+        let dist = a.add(d.scale(t)).sub(at).len();
+        if dist < best.0 {
+            best = (dist, d.norm());
+        }
+    }
+    best.1
+}
+
 fn densify(pts: &[[f64; 3]]) -> Vec<[f64; 3]> {
     let mut out = vec![pts[0]];
     for w in pts.windows(2) {

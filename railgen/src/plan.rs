@@ -234,8 +234,120 @@ fn tracks(net: &mut Net, pts: &[V2], prof: &Profile, from: &Port, to: &Port, lin
             if d - before > class.braking + 1.0 && d - class.braking > 16.0 {
                 let name = if block { format!("V{}", number(k)) } else { "Va".to_string() };
                 net.signal(track, at(d - class.braking), false, Signal::new(class.system, Role::Distant, &name));
+                // Its beacons, at 100, 175 and 250 m in life.
+                for (sign, back) in NE3 {
+                    if d - class.braking - back > 8.0 {
+                        net.board(track, at(d - class.braking - back), false, "railway:signal:distant", sign, None);
+                    }
+                }
             }
             before = d;
+        }
+        boards(net, track, n, line_ref, class, forward, &at);
+    }
+}
+
+/// The beacons before a distant signal standing on its own (Ne 3), blocks before it.
+const NE3: [(&str, f64); 3] = [("ne3_1", 25.0), ("ne3_2", 44.0), ("ne3_3", 62.0)];
+/// Blocks between hectometre posts: 100 m.
+const HECTOMETRE: f64 = 25.0;
+/// The open line long enough for the network's neutral section or slow zone, in blocks.
+const LONG_LEG: usize = 900;
+
+/// The line a track of `line_ref` belongs to, for its kilometres: the legs of a line count on
+/// from one another, each branch line from its own start.
+fn line_of(line_ref: &str) -> String {
+    if line_ref.starts_with('3') { line_ref.to_string() } else { line_ref[..1].to_string() }
+}
+
+/// The boards of a leg of open line of `n` blocks, along one of its tracks, the point `d` blocks
+/// on given by `at`: hectometre posts on the right of the first track; once in the network a
+/// neutral section of the overhead line (El 1v, El 1, El 2) on the high-speed line and one where
+/// pantographs come down (El 3, El 4, El 5) on a local line; an LZB board where the high-speed
+/// line begins; and a slow zone (Lf 1, start and end board) on a local line.
+fn boards(net: &mut Net, track: usize, n: usize, line_ref: &str, class: &Class, forward: bool, at: &dyn Fn(f64) -> [f64; 3]) {
+    let electricity = "railway:signal:electricity";
+    if forward {
+        let line = line_of(line_ref);
+        let km0 = *net.chainage.get(&line).unwrap_or(&0.0);
+        let mut d = HECTOMETRE - km0 % HECTOMETRE;
+        while d < n as f64 - 2.0 {
+            // Kilometre and hectometre, 4 m to the block.
+            let hm = ((km0 + d) * 4.0 / 100.0).round() as i64;
+            net.board(track, at(d), false, "railway:signal:milestone", "hekto", Some(&format!("{} {}", hm / 10, hm % 10)));
+            d += HECTOMETRE;
+        }
+        net.chainage.insert(line, km0 + n as f64);
+    }
+    let mid = n as f64 / 2.0;
+    let fast = class.braking == FAST.braking && class.system == FAST.system && class.radius == FAST.radius;
+    if fast && forward && net.once.insert("lzb") {
+        net.board(track, at(30.0), false, "railway:signal:train_protection", "lzb", Some("LZB"));
+    }
+    if n > LONG_LEG {
+        // The first long leg gets it, for either way: the second way follows right after the first.
+        let mut mine = |first: &'static str, second: &'static str| {
+            if forward { net.once.insert(first) } else { net.once.contains(first) && net.once.insert(second) }
+        };
+        let zone: Option<[(&str, f64); 3]> = if fast && mine("neutral", "neutral back") {
+            Some([("el1v", -60.0), ("el1", 0.0), ("el2", 20.0)])
+        } else if !fast && class.system == System::Hv && mine("pantograph", "pantograph back") {
+            Some([("el3", -60.0), ("el4", 0.0), ("el5", 20.0)])
+        } else {
+            None
+        };
+        if let Some(zone) = zone {
+            // The same stretch of the leg for either way: d counts along the way of travel.
+            let mid = if forward { mid } else { n as f64 - mid };
+            for (sign, off) in zone {
+                net.board(track, at(mid + off), false, electricity, sign, None);
+            }
+        } else if !fast && class.system == System::Ks && forward && net.once.insert("slow") {
+            let start = mid - 40.0;
+            net.board(track, at(start - class.braking), false, "railway:signal:speed_limit", "lf1", Some("6"));
+            net.board(track, at(start), false, "railway:signal:speed_limit", "lf5", Some("A"));
+            net.board(track, at(start + 80.0), false, "railway:signal:speed_limit", "lf5", Some("E"));
+        }
+    }
+}
+
+/// The ends of tracks no other track goes on from: a buffer stop with its Sh 2, and an El 6 a
+/// little before it where the contact wire ends.
+pub fn buffers(net: &mut Net) {
+    let mut uses: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for t in &net.tracks {
+        for (id, _) in &t.nodes {
+            *uses.entry(*id).or_default() += 1;
+        }
+    }
+    for k in 0..net.tracks.len() {
+        let t = &net.tracks[k];
+        let len: f64 = t.pts.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt()).sum();
+        let ends = [(t.nodes[0].0, false), (t.nodes[1].0, true)];
+        for (id, at_end) in ends {
+            if uses.get(&id) != Some(&1) || len < 24.0 {
+                continue;
+            }
+            let pts = &net.tracks[k].pts;
+            let (end, before) = if at_end { (pts[pts.len() - 1], pts[pts.len() - 2]) } else { (pts[0], pts[1]) };
+            let dir = [end[0] - before[0], end[2] - before[2]];
+            let l = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-9);
+            let past = [end[0] + dir[0] / l, end[1], end[2] + dir[1] / l];
+            // Trains run toward the end: the way the track is drawn at its last point, against it at its first.
+            let backward = !at_end;
+            net.board(k, past, backward, "railway:signal:minor", "sh2", None);
+            if let Some(f) = net.features.last_mut() {
+                for (key, value) in f.tags.iter_mut() {
+                    if *key == "railway:signal:position" {
+                        *value = "in_track".to_string();
+                    }
+                }
+            }
+            let end = if at_end { len } else { 0.0 };
+            let first = net.tracks[k].pts[0];
+            if let Some(p) = net.along_track(k, &first, if at_end { end - 10.0 } else { 10.0 }) {
+                net.board(k, p, backward, "railway:signal:electricity", "el6", None);
+            }
         }
     }
 }
@@ -871,7 +983,17 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         line_ports.push(ports);
     }
     // The branch lines' platforms at both ends.
+    // Single-track branch lines are old: semaphores in the west of the map, the Reichsbahn's Hl
+    // light signals in the east.
+    let mut xs: Vec<f64> = branches.iter().filter(|b| matches!(b.junction, Junction::Through(..))).map(|b| b.site.at.x).collect();
+    xs.sort_by(f64::total_cmp);
+    let east = xs.get(xs.len() / 2).copied().unwrap_or(f64::MAX);
     let branch_system = |b: &Branch| match b.junction {
+        Junction::Through(..) if b.site.at.x >= east => System::Hl,
+        Junction::Through(..) => System::Form,
+        Junction::Terminus(..) => LOCAL.system,
+    };
+    let junction_system = |b: &Branch| match b.junction {
         Junction::Through(l, _) => classes[lines[l].0].system,
         Junction::Terminus(..) => LOCAL.system,
     };
@@ -881,7 +1003,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let ends = match b.junction {
             Junction::Through(l, i) => {
                 let j = &lines[l].1[i];
-                let from = station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, b.side, system);
+                let from = station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, b.side, junction_system(b));
                 let to = station::branch_end(&mut net, &mut w, b.at, b.out, b.site.h, b.site.name, system, 1);
                 BranchEnds::Single(from, to)
             }
@@ -948,6 +1070,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             }
         }
     }
+    buffers(&mut net);
     Ok((net, w, summary))
 }
 
@@ -1012,6 +1135,8 @@ fn single_track(net: &mut Net, pts: &[V2], prof: &Profile, start: u64, end: u64,
         net.signal(track, at, true, Signal::new(system, Role::Main("block"), &back));
         k += 1;
     }
+    let at = |d: f64| point((d as usize).min(n - 1));
+    boards(net, track, n, line_ref, &BRANCH, true, &at);
 }
 
 #[cfg(test)]

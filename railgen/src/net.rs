@@ -15,6 +15,9 @@ pub const TRACK_SPACING: f64 = 6.0;
 
 pub type Tags = Vec<(&'static str, String)>;
 
+/// How far inside its entry signal a station's shunting limit (Ra 10) stands.
+const RA10_INSIDE: f64 = 12.0;
+
 pub fn tags(pairs: &[(&'static str, &str)]) -> Tags {
     pairs.iter().map(|&(k, v)| (k, v.to_string())).collect()
 }
@@ -34,13 +37,17 @@ pub struct Feature {
     pub way: u64,
 }
 
-/// The two German signal systems a line or station can have.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The German signal systems a line or station can have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum System {
     /// Ks: one screen is main and distant signal. New lines and big stations.
     Ks,
     /// H/V: main signals (Hp) and distant signals (Vr) of their own. Older lines.
     Hv,
+    /// Hl: the light signals of the Deutsche Reichsbahn, still on lines in the east.
+    Hl,
+    /// Semaphores (Formsignale) of H/V: arms and discs, on old branch lines.
+    Form,
 }
 
 #[derive(Clone, Copy)]
@@ -64,11 +71,13 @@ pub struct Signal<'a> {
     pub speed: Option<u32>,
     /// On a signal bridge over the tracks instead of a mast beside its track.
     pub bridge: bool,
+    /// Leads onto the other track of a double line, with a Zs 6 on its mast.
+    pub wrong_road: bool,
 }
 
 impl<'a> Signal<'a> {
     pub fn new(system: System, role: Role<'a>, name: &'a str) -> Self {
-        Self { system, role, name, speed: None, bridge: false }
+        Self { system, role, name, speed: None, bridge: false, wrong_road: false }
     }
 }
 
@@ -84,6 +93,10 @@ pub struct Net {
     pub features: Vec<Feature>,
     pub stations: Vec<Station>,
     next: u64,
+    /// Blocks counted so far along each line, for its hectometre posts.
+    pub chainage: std::collections::HashMap<String, f64>,
+    /// Things a network has once: its neutral section, its slow zone.
+    pub once: std::collections::HashSet<&'static str>,
 }
 
 impl Net {
@@ -130,6 +143,45 @@ impl Net {
         self.features.push(Feature { id, pos, tags, way });
     }
 
+    /// A board beside a track for trains running the way it is drawn, or against it: `key` is
+    /// the OpenRailwayMap key of its kind, `sign` the sign as DE-ESO names it ("el1", "ne3_2"),
+    /// `text` what it reads, if anything. Not a node of the track: the importer lays no anchor
+    /// for it.
+    pub fn board(&mut self, track: usize, pos: [f64; 3], backward: bool, key: &'static str, sign: &str, text: Option<&str>) {
+        let value = format!("DE-ESO:{sign}");
+        let mut t = tags(&[
+            ("railway", "signal"),
+            (key, &value),
+            ("railway:signal:direction", if backward { "backward" } else { "forward" }),
+            ("railway:signal:position", "right"),
+        ]);
+        if let Some(text) = text {
+            t.push(("railway:signal:text", text.to_string()));
+        }
+        let id = self.id();
+        let way = self.tracks[track].id;
+        self.features.push(Feature { id, pos, tags: t, way });
+    }
+
+    /// The point `distance` blocks on from `pos` along a track as it is drawn (back for a
+    /// negative distance), or `None` past either end.
+    pub fn along_track(&self, track: usize, pos: &[f64; 3], distance: f64) -> Option<[f64; 3]> {
+        let pts = &self.tracks[track].pts;
+        let mut want = along(pts, pos) + distance;
+        if want < 0.0 {
+            return None;
+        }
+        for w in pts.windows(2) {
+            let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt();
+            if want <= len {
+                let t = if len > 0.0 { want / len } else { 0.0 };
+                return Some([0, 1, 2].map(|k| w[0][k] + (w[1][k] - w[0][k]) * t));
+            }
+            want -= len;
+        }
+        None
+    }
+
     /// A signal for trains running the way the track is drawn, or against it, tagged as
     /// OpenRailwayMap tags German signals.
     pub fn signal(&mut self, track: usize, pos: [f64; 3], backward: bool, signal: Signal) {
@@ -140,27 +192,36 @@ impl Net {
             ("ref", signal.name),
         ]);
         let ks = signal.system == System::Ks;
+        let (main_sign, distant_sign) = match signal.system {
+            System::Ks => ("DE-ESO:ks", "DE-ESO:ks"),
+            System::Hl => ("DE-ESO:hl", "DE-ESO:hl"),
+            System::Hv | System::Form => ("DE-ESO:hp", "DE-ESO:vr"),
+        };
+        let form = if signal.system == System::Form { "semaphore" } else { "light" };
         let main = |t: &mut Tags, function: &str| {
             t.extend(tags(&[
-                ("railway:signal:main", if ks { "DE-ESO:ks" } else { "DE-ESO:hp" }),
-                ("railway:signal:main:form", "light"),
+                ("railway:signal:main", main_sign),
+                ("railway:signal:main:form", form),
                 ("railway:signal:main:function", function),
             ]));
+            if signal.system == System::Form {
+                // An entry signal has the second arm for a diverging route.
+                let states = if function == "entry" { "DE-ESO:hp0;DE-ESO:hp1;DE-ESO:hp2" } else { "DE-ESO:hp0;DE-ESO:hp1" };
+                t.push(("railway:signal:main:states", states.to_string()));
+            }
         };
         let distant = |t: &mut Tags| {
-            t.extend(tags(&[
-                ("railway:signal:distant", if ks { "DE-ESO:ks" } else { "DE-ESO:vr" }),
-                ("railway:signal:distant:form", "light"),
-            ]));
+            t.extend(tags(&[("railway:signal:distant", distant_sign), ("railway:signal:distant:form", form)]));
         };
         match signal.role {
             Role::Main(function) => main(&mut t, function),
-            // Ks shows both on one screen; H/V hangs a distant signal under the main one.
+            // Ks shows both on one screen, so does Hl; H/V hangs a distant signal under the main one.
             Role::Combined(function) if ks => t.extend(tags(&[
                 ("railway:signal:combined", "DE-ESO:ks"),
                 ("railway:signal:combined:form", "light"),
                 ("railway:signal:combined:function", function),
             ])),
+            Role::Combined(function) if signal.system == System::Hl => main(&mut t, function),
             Role::Combined(function) => {
                 main(&mut t, function);
                 distant(&mut t);
@@ -181,7 +242,34 @@ impl Net {
                 ("railway:signal:speed_limit:speed", &speed.to_string()),
             ]));
         }
+        // Entry and exit signals can give a substitute signal: Zs 1, on Ks exits Zs 7, and Zs 8
+        // where the route leads onto the other track. The Zs 6 there shows that it does.
+        let function = match signal.role {
+            Role::Main(f) | Role::Combined(f) => f,
+            _ => "",
+        };
+        if function == "entry" || function == "exit" {
+            let replacement = if signal.wrong_road && ks {
+                "DE-ESO:zs8"
+            } else if ks && function == "exit" {
+                "DE-ESO:zs7"
+            } else {
+                "DE-ESO:zs1"
+            };
+            t.push(("railway:signal:replacement", replacement.to_string()));
+        }
+        if signal.wrong_road {
+            t.push(("railway:signal:wrong_road", "DE-ESO:zs6".to_string()));
+        }
+        let ra10 = function == "entry" && !signal.wrong_road;
         self.feature(track, pos, t);
+        // Shunting moves leaving the station halt at an Ra 10 a little inside its entry signal.
+        if ra10 {
+            let inside = if backward { -RA10_INSIDE } else { RA10_INSIDE };
+            if let Some(at) = self.along_track(track, &pos, inside) {
+                self.board(track, at, !backward, "railway:signal:shunting", "ra10", None);
+            }
+        }
     }
 
     /// Where trains halt at a platform, with an Ne 5 board for those running the way the track is
@@ -244,8 +332,11 @@ impl Net {
                 let track = self.tracks.iter().find(|t| t.id == f.way).unwrap();
                 let mut order: Vec<(f64, u64)> = track.nodes.iter().map(|(id, p)| (along(&track.pts, p), *id)).collect();
                 order.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let index = order.iter().position(|&(_, id)| id == f.id).unwrap();
-                json!({"id": f.id, "x": p[0], "y": p[1], "z": p[2], "tags": map(&f.tags), "on": [{"way": f.way, "index": index}]})
+                let on = match order.iter().position(|&(_, id)| id == f.id) {
+                    Some(index) => json!([{"way": f.way, "index": index}]),
+                    None => json!([{"way": f.way}]),
+                };
+                json!({"id": f.id, "x": p[0], "y": p[1], "z": p[2], "tags": map(&f.tags), "on": on})
             })
             .collect();
         let stations: Vec<Value> = self

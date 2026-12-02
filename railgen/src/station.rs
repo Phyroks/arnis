@@ -189,8 +189,10 @@ pub fn crossover(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64)
         }
         net.chain(rail(&[("service", "crossover")]), pieces, a_id, b_id);
     }
-    net.signal(fwd, f.at(-CROSSOVER_HALF + 4.0, HALF), false, Signal::new(System::Ks, Role::Combined("entry"), "A"));
-    net.signal(bwd, f.at(CROSSOVER_HALF - 4.0, -HALF), false, Signal::new(System::Ks, Role::Combined("entry"), "F"));
+    // Their routes may lead onto the other track: Zs 6.
+    let entry = |name| Signal { wrong_road: true, ..Signal::new(System::Ks, Role::Combined("entry"), name) };
+    net.signal(fwd, f.at(-CROSSOVER_HALF + 4.0, HALF), false, entry("A"));
+    net.signal(bwd, f.at(CROSSOVER_HALF - 4.0, -HALF), false, entry("F"));
     let wide = (-HALF - APRON, HALF + APRON);
     f.ground(w, (-port, port), wide, wide, |_, _| false);
     for track in [fwd, bwd] {
