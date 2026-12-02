@@ -14,6 +14,8 @@ pub const FILE_NAME: &str = "rail_works.json";
 
 /// How far from a line's middle its level bed reaches: two tracks and a shoulder.
 pub const BED: f64 = TRACK_SPACING / 2.0 + 3.1;
+/// The same for a single track.
+pub const BED_SINGLE: f64 = 3.1;
 /// How far from a track's middle its ballast reaches where it has a bed of its own: between two
 /// tracks six apart it meets the other's.
 const BALLAST: f64 = 3.1;
@@ -41,8 +43,8 @@ const WIDE_WATER: usize = 40;
 const TIED: (usize, usize) = (28, 72);
 /// Length and height of one field of a truss; trains pass under its top.
 const PANEL: usize = 8;
-/// How far from a bridge's middle parapets, trusses and arches stand, clear of the trains.
-const EDGE: f64 = BED - 0.3;
+/// How far inside the bed's edge parapets, trusses and arches stand, clear of the trains.
+const EDGE_IN: f64 = 0.3;
 
 pub const STONE: &str = "minecraft:stone";
 pub const GRAVEL: &str = "minecraft:gravel";
@@ -88,16 +90,17 @@ const WALKWAY: &str = "minecraft:smooth_stone";
 /// Length from which a tunnel is a concrete tube.
 const CONCRETE_TUNNEL: usize = 300;
 
-/// Clear height of a tunnel `off` from its middle: upright walls three blocks high, over them
-/// a round vault, as wide as the bed and nine blocks high at its crown.
-fn vault(off: f64) -> i32 {
-    let radius = BED + 0.4;
+/// Clear height of a tunnel `off` from its middle, its bed `bed` either side: upright walls three
+/// blocks high, over them a round vault as wide as the bed (nine blocks high at its crown over
+/// two tracks).
+fn vault(off: f64, bed: f64) -> i32 {
+    let radius = bed + 0.4;
     3 + ((radius * radius - off * off).max(0.0).sqrt() + 0.5).floor() as i32
 }
 
-/// Noise barriers: how far from the line's middle they stand (clear of the bed), their height
+/// Noise barriers: how far beyond the bed they stand, their height
 /// over the rail, the blocks from post to post, and how deep a cutting needs none.
-const BARRIER_OFF: f64 = BED + 1.2;
+const BARRIER_OUT: f64 = 1.2;
 const BARRIER_HEIGHT: i32 = 3;
 const BARRIER_BAY: usize = 5;
 const BARRIER_CUTTING: f64 = 3.0;
@@ -373,8 +376,9 @@ pub fn ballast(w: &mut Works, pts: &[[f64; 3]]) {
 /// Everything a double-track line along `pts` (a block apart) with heights `prof` stands on.
 ///
 /// `barrier` says for each point whether the line has noise barriers there.
-pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
+pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f64) {
     let n = pts.len();
+    let (edge, barrier_off) = (bed - EDGE_IN, bed + BARRIER_OUT);
     let tan = tangents(pts);
     let runs = prof.runs();
     let mut run_of = vec![0usize; n];
@@ -387,10 +391,10 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
         .map(|i| match prof.kind[i] {
             Kind::Open => {
                 let near = depth[i.saturating_sub(8)..(i + 9).min(n)].iter().fold(0.0, |a: f64, &b| a.max(b));
-                BED + 4.0 + FILL_SLOPE * near
+                bed + 4.0 + FILL_SLOPE * near
             }
-            Kind::Bridge => BED,
-            Kind::Tunnel => BED + 3.0,
+            Kind::Bridge => bed,
+            Kind::Tunnel => bed + 3.0,
         })
         .collect();
 
@@ -435,14 +439,14 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
         let (first, last, _) = runs[run_of[i]];
         match prof.kind[i] {
             Kind::Open => {
-                if off <= BED {
+                if off <= bed {
                     w.bed(x, z, rail);
                 } else {
-                    w.slope(x, z, rail, off - BED);
+                    w.slope(x, z, rail, off - bed);
                 }
             }
             Kind::Bridge => {
-                if off > BED {
+                if off > bed {
                     continue;
                 }
                 let design = bridges[&first].design;
@@ -451,7 +455,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
                 match bridges[&first].parts[i - first] {
                     Some((s, len)) => design.span(w, x, z, rail, s, len),
                     // Under beams and trusses the piers are narrower than the deck.
-                    None if off > BED - 1.0 && !matches!(design, Design::Stone | Design::Concrete) => {
+                    None if off > bed - 1.0 && !matches!(design, Design::Stone | Design::Concrete) => {
                         w.set(x, z, rail - 2, rail - 2, GIRDER)
                     }
                     None => w.fill(x, z, rail - 2, design.pier(), design.pier(), PIER_DEPTH),
@@ -464,23 +468,23 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
                     if last - first >= CONCRETE_TUNNEL { (TUBE, CONCRETE) } else { (MASONRY, PORTAL_STONE) };
                 let mouth = i - first < 3 || last - i < 3;
                 let (shell, ring) = (if mouth { portal } else { lining }, i32::from(mouth));
-                let side = vault(BED - 0.5);
-                if off <= BED {
-                    let room = vault(off);
+                let side = vault(bed - 0.5, bed);
+                if off <= bed {
+                    let room = vault(off, bed);
                     w.set(x, z, rail - 2, rail - 2, STONE);
                     w.set(x, z, rail - 1, rail - 1, GRAVEL);
                     w.set(x, z, rail, rail + room - 1, AIR);
-                    if off > BED - 1.0 {
+                    if off > bed - 1.0 {
                         // The escape walkway beside the tracks, level with a carriage's step.
                         w.set(x, z, rail, rail, WALKWAY);
                     }
                     w.set(x, z, rail + room, rail + room + ring, shell);
-                } else if off <= BED + 1.0 {
+                } else if off <= bed + 1.0 {
                     w.set(x, z, rail - 1, rail + side + ring, shell);
                     if i % 12 == 0 && !mouth {
                         w.set(x, z, rail + 3, rail + 3, LIGHT);
                     }
-                } else if mouth && off <= BED + 2.0 {
+                } else if mouth && off <= bed + 2.0 {
                     w.set(x, z, rail - 1, rail + side, shell);
                 }
             }
@@ -494,7 +498,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
             let q = pts[i].add(tan[i].right().scale(v));
             (block(q.x), block(q.z))
         };
-        for side in [-EDGE, EDGE] {
+        for side in [-edge, edge] {
             for (x, z, i) in beside(pts, &tan, first, first + bridge.parts.len() - 1, side) {
                 bridge.design.edge(w, x, z, rail_at(i), bridge.parts[i - first], tan[i]);
                 // A noise barrier on a bridge is of glass, over the parapet.
@@ -508,8 +512,8 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
             let post = part.is_some_and(|(s, len)| s.min(len - 1 - s) % PANEL == 0);
             if bridge.design == Design::Truss && post {
                 let top = rail_at(first + k) + PANEL as i32;
-                for step in 0..=(4.0 * EDGE) as usize {
-                    let (x, z) = at(first + k, step as f64 / 2.0 - EDGE);
+                for step in 0..=(4.0 * edge) as usize {
+                    let (x, z) = at(first + k, step as f64 / 2.0 - edge);
                     w.set(x, z, top, top, STEEL);
                 }
             }
@@ -529,7 +533,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
         while i + 1 < n && walled(i + 1) {
             i += 1;
         }
-        for side in [-BARRIER_OFF, BARRIER_OFF] {
+        for side in [-barrier_off, barrier_off] {
             for (x, z, k) in beside(pts, &tan, from, i, side) {
                 let rail = rail_at(k);
                 w.fill(x, z, rail, BARRIER_FOOT, BARRIER_FOOT, 8);
