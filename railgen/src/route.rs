@@ -53,6 +53,9 @@ pub struct Cfg {
 
 /// Lattice points from `from` to `to`, leaving along heading `h0` and arriving along `h1`.
 /// `blocked` keeps the line out of places, other stations above all.
+/// The least margin the search keeps around the two ends, in blocks.
+const REACH: f64 = 1500.0;
+
 pub fn route(
     s: &Survey,
     from: (i32, i32),
@@ -63,10 +66,15 @@ pub fn route(
     blocked: &dyn Fn(f64, f64) -> bool,
 ) -> Option<Vec<V2>> {
     let cell = c.cell;
-    let ox = s.min_x.div_euclid(cell) * cell + cell;
-    let oz = s.min_z.div_euclid(cell) * cell + cell;
-    let nx = ((s.max_x() - ox) / cell) as i64;
-    let nz = ((s.max_z() - oz) / cell) as i64;
+    // Only around the two ends, as far again as they lie apart and at least `REACH`: a line goes
+    // no further out of its way, and the search keeps to a size that fits a large survey.
+    let apart = (((to.0 - from.0) as f64).powi(2) + ((to.1 - from.1) as f64).powi(2)).sqrt();
+    let margin = (apart * 0.6).max(REACH) as i32;
+    let snap = |v: i32| v.div_euclid(cell) * cell;
+    let ox = snap(from.0.min(to.0) - margin).max(s.min_x.div_euclid(cell) * cell + cell);
+    let oz = snap(from.1.min(to.1) - margin).max(s.min_z.div_euclid(cell) * cell + cell);
+    let nx = ((s.max_x().min(from.0.max(to.0) + margin) - ox) / cell) as i64;
+    let nz = ((s.max_z().min(from.1.max(to.1) + margin) - oz) / cell) as i64;
     if nx < 2 || nz < 2 {
         return None;
     }

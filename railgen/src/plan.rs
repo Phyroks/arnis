@@ -29,9 +29,12 @@ const SITE_RELIEF: i32 = 20;
 /// How far a station keeps from the edge of the surveyed area.
 const MARGIN: f64 = 420.0;
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 36] = [
     "Neustadt", "Steinbach", "Waldheim", "Lindenau", "Rosenthal", "Eichfeld", "Hohenberg", "Altenau", "Birkenfeld",
-    "Kirchberg", "Talheim", "Seedorf",
+    "Kirchberg", "Talheim", "Seedorf", "Bergfelde", "Mühlhausen", "Erlenbach", "Grünau", "Hasselfeld", "Kaltenbrunn",
+    "Lauterbach", "Marienthal", "Oberhof", "Ilmenrode", "Rabenstein", "Sonnewalde", "Tannroda", "Ulrichshall",
+    "Wiesenau", "Zellbach", "Buchholz", "Dornstedt", "Falkenried", "Gernrode", "Hainichen", "Ostermark", "Pfaffroda",
+    "Schwarzbach",
 ];
 
 pub struct Options {
