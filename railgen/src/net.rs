@@ -184,9 +184,10 @@ impl Net {
         self.feature(track, pos, t);
     }
 
-    /// Where trains halt at a platform.
-    pub fn stop(&mut self, track: usize, pos: [f64; 3], station: &str, platform: &str) {
-        let tags = tags(&[
+    /// Where trains halt at a platform, with an Ne 5 board for those running the way the track is
+    /// drawn, or against it.
+    pub fn stop(&mut self, track: usize, pos: [f64; 3], backward: bool, station: &str, platform: &str) {
+        let stop = tags(&[
             ("public_transport", "stop_position"),
             ("railway", "stop"),
             ("train", "yes"),
@@ -194,7 +195,15 @@ impl Net {
             // The importer names the Create station after it: "Neustadt Hbf Gleis 5".
             ("local_ref", &format!("Gleis {platform}")),
         ]);
-        self.feature(track, pos, tags);
+        self.feature(track, pos, stop);
+        let board = tags(&[
+            ("railway", "signal"),
+            ("railway:signal:stop", "DE-ESO:ne5"),
+            ("railway:signal:stop:form", "sign"),
+            ("railway:signal:direction", if backward { "backward" } else { "forward" }),
+            ("railway:signal:position", "right"),
+        ]);
+        self.feature(track, pos, board);
     }
 
     pub fn station(&mut self, at: V2, name: &str) {

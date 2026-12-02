@@ -14,8 +14,9 @@ pub const FILE_NAME: &str = "rail_works.json";
 
 /// How far from a line's middle its level bed reaches: two tracks and a shoulder.
 pub const BED: f64 = TRACK_SPACING / 2.0 + 3.1;
-/// How far from a track's middle its ballast reaches where it has a bed of its own.
-const BALLAST: f64 = 2.6;
+/// How far from a track's middle its ballast reaches where it has a bed of its own: between two
+/// tracks six apart it meets the other's.
+const BALLAST: f64 = 3.1;
 /// Blocks an embankment runs out for each block it falls, at most and at least: slopes are
 /// steeper in one place and flatter in the next, as soil lies.
 const FILL_SLOPE: f64 = 2.0;

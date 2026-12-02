@@ -173,8 +173,8 @@ pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, 
         net.signal(main, f.at(u(-port + ENTRY_INSIDE), side * HALF), false, Signal::new(system, Role::Main("entry"), entry));
         net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[0])));
         net.signal(siding, f.at(u(half + 2.0), side * OUTER), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[1])));
-        net.stop(main, f.at(0.0, side * HALF), name, refs[0]);
-        net.stop(siding, f.at(0.0, side * OUTER), name, refs[1]);
+        net.stop(main, f.at(0.0, side * HALF), false, name, refs[0]);
+        net.stop(siding, f.at(0.0, side * OUTER), false, name, refs[1]);
     }
     net.station(at, name);
     let wide = (-OUTER - APRON, OUTER + APRON);
@@ -270,7 +270,8 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
             let sign = Signal { bridge: departing, ..Signal::new(System::Ks, Role::Main(function), &sign_name) };
             net.signal(track, f.at(platform_end + 2.0, v), departing != outward, sign);
         }
-        net.stop(track, f.at(stop + PLATFORM / 2.0, v), name, platform);
+        // Trains arrive running toward the buffers.
+        net.stop(track, f.at(stop + PLATFORM / 2.0, v), outward, name, platform);
     }
     net.signal(out, f.at(yard_join + 8.0, HALF), false, Signal::new(System::Ks, Role::Main("exit"), &format!("ZA{}", refs[0])));
     // Every train into a terminus takes a turnout or stops at the buffers: 40 from here.
