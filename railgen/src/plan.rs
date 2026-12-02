@@ -130,28 +130,25 @@ fn sites(s: &Survey, o: &Options) -> Vec<Site> {
     chosen
 }
 
-/// The stations in the order one line passes them: along the longest way across them, then
-/// with stretches of it turned around as long as that shortens the line, so it does not double
-/// back and cross itself.
-fn chain(sites: Vec<Site>) -> Vec<Site> {
-    let mut sites = across(sites);
-    let leg = |s: &[Site], i: usize, j: usize| if j < s.len() { s[i].at.sub(s[j].at).len() } else { 0.0 };
+/// Orders `sites` for a line from `start` to `end` through all of them: turns stretches around
+/// as long as that shortens it, so it neither doubles back nor crosses itself.
+fn untangle(sites: &mut [Site], start: V2, end: V2) {
+    let at = |s: &[Site], i: isize| if i < 0 { start } else if i as usize >= s.len() { end } else { s[i as usize].at };
+    let leg = |s: &[Site], i: isize, j: isize| at(s, i).sub(at(s, j)).len();
     let mut shorter = true;
     while shorter {
         shorter = false;
-        for a in 0..sites.len() {
-            for b in a + 1..sites.len() {
-                // Turning a..=b around changes the legs into a and out of b.
-                let before = if a > 0 { leg(&sites, a - 1, a) } else { 0.0 } + leg(&sites, b, b + 1);
-                let after = if a > 0 { leg(&sites, a - 1, b) } else { 0.0 } + leg(&sites, a, b + 1);
+        for a in 0..sites.len() as isize {
+            for b in a + 1..sites.len() as isize {
+                let before = leg(sites, a - 1, a) + leg(sites, b, b + 1);
+                let after = leg(sites, a - 1, b) + leg(sites, a, b + 1);
                 if after + 1e-6 < before {
-                    sites[a..=b].reverse();
+                    sites[a as usize..=b as usize].reverse();
                     shorter = true;
                 }
             }
         }
     }
-    sites
 }
 
 fn across(mut sites: Vec<Site>) -> Vec<Site> {
@@ -258,6 +255,11 @@ struct Class {
 /// An older line: H/V signals, blocks of 2 km in life and distant signals of their own 1 km
 /// before each main signal, as measured.
 const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, barriers: false, system: System::Hv, block: 512.0, braking: 256.0 };
+/// A second local line, on the far side of the high-speed line: Ks signals, so that the map has
+/// areas of both systems.
+const LOCAL_KS: Class = Class { system: System::Ks, ..LOCAL };
+/// A branch line: one track, tighter curves.
+const BRANCH: Class = Class { radius: 160.0, ..LOCAL };
 /// The high-speed line between the two termini: wide curves, gentle gradients, and it would
 /// rather bridge and tunnel than turn. Ks signals, each announcing the next.
 const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
@@ -362,6 +364,11 @@ fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64) -> Option<i32> {
     (hi - lo <= SITE_RELIEF as f64).then(|| (sum / n as f64).round() as i32)
 }
 
+/// Where a line leaves a through station toward the far terminus.
+fn front_of(site: &Site) -> End {
+    (site.at.add(site.along.scale(station::THROUGH_PORT)), site.along, site.h)
+}
+
 fn cell(v: f64) -> i32 {
     (v / CELL as f64).round() as i32
 }
@@ -393,6 +400,11 @@ fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &
         .collect();
     works::line(w, pts, prof, &barrier);
     tracks(net, pts, prof, from, to, line_ref, class);
+    note_line(summary, name, pts, prof);
+}
+
+/// Notes a line in the summary: its length, its bridges and tunnels.
+fn note_line(summary: &mut Summary, name: String, pts: &[V2], prof: &Profile) {
     let count = |kind: Kind| {
         let runs: Vec<_> = prof.runs().into_iter().filter(|r| r.2 == kind).collect();
         (runs.iter().map(|r| r.1 - r.0 + 1).sum::<usize>(), runs.len())
@@ -416,157 +428,410 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             found.len()
         ));
     }
-    let mut found = chain(found);
+    // The termini are the two stations farthest apart; the others lie between or beyond.
+    let mut found = across(found);
     for (i, site) in found.iter_mut().enumerate() {
         site.name = NAMES[i % NAMES.len()];
     }
-    // A station the high-speed line cuts off from the local one is left out, and the rest is
-    // planned again: the termini then face the lines that are left.
-    let mut notes = Vec::new();
-    loop {
-        match attempt(s, chain(found), notes)? {
-            Ok(done) => return Ok(done),
-            Err((kept, said)) => (found, notes) = (kept, said),
-        }
-    }
-}
-
-/// What is left to plan again: the stations kept, and what was said about the others.
-type Again = (Vec<Site>, Vec<String>);
-
-fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(Net, Works, Summary), Again>, String> {
     let last = found.len() - 1;
-    // The way out of each station: for a terminus toward its neighbour and the other terminus,
-    // for the others along the line.
-    let toward = |i: usize, j: usize| found[j].at.sub(found[i].at).norm();
-    let way: Vec<V2> = (0..=last)
-        .map(|i| match i {
-            0 => toward(0, 1).add(toward(0, last)),
-            i if i == last => toward(last, last - 1).add(toward(last, 0)),
-            i => found[i + 1].at.sub(found[i - 1].at),
-        })
-        .collect();
-    let found: Vec<Site> = found.into_iter().zip(&way).map(|(site, dir)| turned(s, site, *dir)).collect();
     let mut net = Net::default();
     let mut w = Works::default();
-    let mut summary = Summary { stations: Vec::new(), lines: Vec::new(), structures: Vec::new(), notes };
-    let name = |i: usize| {
-        if i == 0 || i == last { format!("{} Hbf", found[i].name) } else { found[i].name.to_string() }
-    };
+    let mut summary = Summary { stations: Vec::new(), lines: Vec::new(), structures: Vec::new(), notes: Vec::new() };
 
-    // The termini: the buffers behind the site's middle, the platforms on it.
-    let ends = [0, last].map(|i| {
-        let out = facing(found[i].along, way[i]);
-        (snap(found[i].at.sub(out.scale(station::TERMINUS_PORT / 2.0))), out, found[i].h)
-    });
-    // The high-speed line runs from terminus to terminus beside the local one, on the side with
-    // fewer stations: the two never cross, so a station beyond it is left out. +1 is on the
-    // right going from the first terminus to the last.
-    let chord = ends[1].0.sub(ends[0].0);
-    let on_right = found[1..last].iter().filter(|p| p.at.sub(ends[0].0).dot(chord.right()) > 0.0).count();
-    let side = if 2 * on_right > last - 1 { -1.0 } else { 1.0 };
-    // Looking out of the last terminus, the right of that journey is on the left.
-    let beside = [side * station::TERMINUS_WIDTH, -side * station::TERMINUS_WIDTH];
-    let fast_at = [0, 1].map(|k| ends[k].0.add(ends[k].1.right().scale(beside[k])));
-    let mut boxes: Vec<[f64; 4]> = (0..2)
-        .flat_map(|k| [station::footprint(ends[k].0, ends[k].1, true), station::footprint(fast_at[k], ends[k].1, true)])
-        .collect();
-    let through_box = |site: &Site| station::footprint(site.at, site.along, false);
-    let fast = {
-        let boxes: Vec<[f64; 4]> = boxes.iter().copied().chain(found[1..last].iter().map(through_box)).collect();
-        let end = |k: usize| (fast_at[k].add(ends[k].1.scale(station::TERMINUS_PORT)), ends[k].1, ends[k].2);
-        fast_line(s, end(0), end(1), &boxes, &mut summary.notes)
+    // The termini at the ends, facing the middle of all the other stations: the lines leave toward
+    // them, and one that came from the side would have to loop around to enter. The stations
+    // between lie along the line from one terminus to the other until their own line is known:
+    // their sites were judged for that.
+    let toward_rest = |k: usize| {
+        let rest: Vec<V2> = found.iter().enumerate().filter(|&(i, _)| i != k).map(|(_, site)| site.at).collect();
+        let middle = rest.iter().fold(V2::new(0.0, 0.0), |a, &p| a.add(p)).scale(1.0 / rest.len() as f64);
+        middle.sub(found[k].at)
     };
+    let termini = [(0, toward_rest(0)), (last, toward_rest(last))]
+        .map(|(i, way)| {
+            let site = turned(s, found[i].clone(), way);
+            let out = facing(site.along, way);
+            (snap(site.at.sub(out.scale(station::TERMINUS_PORT / 2.0))), out, site.h, site)
+        });
+    let chord = termini[1].0.sub(termini[0].0);
+    let middle: Vec<Site> = found[1..last].iter().map(|site| turned(s, site.clone(), chord)).collect();
+    let hbf = |k: usize| format!("{} Hbf", termini[k].3.name);
+
+    // A terminus has a half for each line: the local line on one side, the high-speed line in the
+    // middle, a second local line beyond it, so that none crosses another. The high-speed line's
+    // half lies toward the side with fewer stations. +1 is on the right going from the first
+    // terminus to the last; looking out of the last, the right of that journey is on the left.
+    let on_right = middle.iter().filter(|p| p.at.sub(termini[0].0).dot(chord.right()) > 0.0).count();
+    let side = if 2 * on_right > middle.len() { -1.0 } else { 1.0 };
+    let beside = [side * station::TERMINUS_WIDTH, -side * station::TERMINUS_WIDTH];
+    let half_at = |k: usize, n: f64| termini[k].0.add(termini[k].1.right().scale(n * beside[k]));
+    let port_of = |k: usize, n: f64| -> End { (half_at(k, n).add(termini[k].1.scale(station::TERMINUS_PORT)), termini[k].1, termini[k].2) };
+    let mut boxes: Vec<[f64; 4]> = (0..2)
+        .flat_map(|k| (0..3).map(move |n| (k, n as f64)))
+        .map(|(k, n)| station::footprint(half_at(k, n), termini[k].1, true))
+        .collect();
+    // Beyond the first local line's half, on the far side from the high-speed line, room for the
+    // platforms of a branch line.
+    boxes.extend((0..2).map(|k| station::footprint_end(half_at(k, BRANCH_HALF), termini[k].1)));
+    boxes.extend(middle.iter().map(|site| station::footprint(site.at, site.along, false)));
+
+    // The high-speed line first: it takes the straightest way, the local lines keep clear of it.
+    let fast = fast_line(s, port_of(0, 1.0), port_of(1, 1.0), &boxes, &mut summary.notes);
     if let Err(e) = &fast {
         summary.notes.push(format!("no high-speed line: {e}"));
     }
-
-    // The stations between, in the order of the line: those on the local line's side.
-    let mut order = vec![0];
-    for i in 1..last {
-        let served = fast.as_ref().map_or(true, |(legs, _)| {
-            let pts: Vec<V2> = legs.iter().flat_map(|(pts, _)| pts.iter().copied()).collect();
-            let near = |k: &usize| pts[*k].sub(found[i].at).len();
-            let k = (1..pts.len() - 1).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap();
-            let across = found[i].at.sub(pts[k]).dot(pts[k + 1].sub(pts[k - 1]).norm().right());
-            across * side < -200.0
-        });
-        if served {
-            order.push(i);
-        } else {
-            summary.notes.push(format!("{} is left out: it lies beyond the high-speed line", name(i)));
-        }
-    }
-    order.push(last);
-    if order.len() <= last {
-        return Ok(Err((order.iter().map(|&i| found[i].clone()).collect(), summary.notes)));
-    }
-
-    let mut ports: Vec<(Option<Port>, Option<Port>)> = Vec::new();
-    let mut fast_ports = Vec::new();
-    for (n, &i) in order.iter().enumerate() {
-        let site = &found[i];
-        if i == 0 || i == last {
-            let k = usize::from(i == last);
-            let (at, out, h) = ends[k];
-            let other = if fast.is_ok() { beside[k] } else { 0.0 };
-            let port = station::terminus(&mut net, &mut w, at, out, h, &name(i), 1, other);
-            ports.push(if i == 0 { (None, Some(port)) } else { (Some(port), None) });
-            if fast.is_ok() {
-                fast_ports.push(station::terminus(&mut net, &mut w, fast_at[k], out, h, &name(i), 5, -other));
+    let mut taken = std::collections::HashSet::new();
+    let fast_pts: Vec<V2> = match &fast {
+        Ok((legs, overtaking)) => {
+            for (pts, _) in legs {
+                occupy(&mut taken, pts);
             }
-        } else {
-            let along = facing(site.along, found[order[n + 1]].at.sub(found[order[n - 1]].at));
-            boxes.push(station::footprint(site.at, along, false));
-            let (back, front) = station::through(&mut net, &mut w, site.at, along, site.h, &name(i), LOCAL.system);
-            ports.push((Some(back), Some(front)));
+            if let Some(o) = overtaking {
+                boxes.push(station::footprint_of(o.at, o.dir, o.port));
+            }
+            legs.iter().flat_map(|(pts, _)| pts.iter().copied()).collect()
         }
-        summary.stations.push((name(i), site.at.x as i32, site.h, site.at.z as i32));
+        Err(_) => Vec::new(),
+    };
+
+    // Each station between the termini to the local line on its side of the high-speed line. One
+    // beyond a terminus, or close to the high-speed line, gets a branch line instead, as does one
+    // a local line finds no way to.
+    let mut sides: [Vec<Site>; 2] = [Vec::new(), Vec::new()];
+    let mut spare: Vec<Site> = Vec::new();
+    for site in middle {
+        let t = site.at.sub(termini[0].0).dot(chord) / chord.dot(chord);
+        if !(BETWEEN..=1.0 - BETWEEN).contains(&t) {
+            spare.push(site);
+            continue;
+        }
+        let across = if fast_pts.len() < 3 {
+            -1.0 * side * 1000.0
+        } else {
+            let near = |k: &usize| fast_pts[*k].sub(site.at).len();
+            let k = (1..fast_pts.len() - 1).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap();
+            site.at.sub(fast_pts[k]).dot(fast_pts[k + 1].sub(fast_pts[k - 1]).norm().right()) * side
+        };
+        if across < -200.0 {
+            sides[0].push(site);
+        } else if across > 200.0 && fast.is_ok() {
+            sides[1].push(site);
+        } else {
+            spare.push(site);
+        }
     }
 
-    // The overtaking station of the high-speed line.
+    // Route each local line, station to station, in the order they lie between the termini.
+    let classes = [&LOCAL, &LOCAL_KS];
+    let mut lines: Vec<(usize, Vec<Site>, Vec<(Vec<V2>, Profile)>)> = Vec::new();
+    for (n, mut stations) in sides.into_iter().enumerate() {
+        if n == 1 && stations.is_empty() {
+            continue;
+        }
+        stations.sort_by(|a, b| a.at.sub(termini[0].0).dot(chord).total_cmp(&b.at.sub(termini[0].0).dot(chord)));
+        untangle(&mut stations, termini[0].0, termini[1].0);
+        // The half of the terminus this line ends at: next to the high-speed line's, either side.
+        let half = if n == 0 { 0.0 } else { 2.0 };
+        let leg = |from: End, to: End, taken: &std::collections::HashSet<(i32, i32)>| {
+            let blocked = |x: f64, z: f64| {
+                !s.contains(x, z, 64.0)
+                    || taken.contains(&(cell(x), cell(z)))
+                    || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
+            };
+            course(s, from, to, classes[n], &blocked)
+        };
+        // Station by station; one the line finds no way to gets a branch line instead.
+        let mut kept: Vec<Site> = Vec::new();
+        let mut legs: Vec<(Vec<V2>, Profile)> = Vec::new();
+        let mut line_taken = taken.clone();
+        let next_of: Vec<V2> = (0..stations.len()).map(|i| stations.get(i + 1).map_or(termini[1].0, |s| s.at)).collect();
+        for (i, mut site) in stations.into_iter().enumerate() {
+            // Facing the way from the station before it to the one after, so the line runs straight in.
+            let prev = kept.last().map_or(termini[0].0, |s: &Site| s.at);
+            let way = next_of[i].sub(prev);
+            // One the line would have to turn sharply at, off to the side of its way, gets a branch.
+            if site.at.sub(prev).norm().dot(next_of[i].sub(site.at).norm()) < SHARP {
+                spare.push(site);
+                continue;
+            }
+            // Turned along that way where the ground allows it and it keeps clear of the lines so far.
+            let turned_site = turned(s, site.clone(), way);
+            let clear = |site: &Site| {
+                let b = station::footprint(site.at, site.along, false);
+                let mut z = b[1];
+                let mut free = true;
+                while z <= b[3] && free {
+                    let mut x = b[0];
+                    while x <= b[2] && free {
+                        free = !line_taken.contains(&(cell(x), cell(z)));
+                        x += CELL as f64;
+                    }
+                    z += CELL as f64;
+                }
+                free
+            };
+            if clear(&turned_site) {
+                site = turned_site;
+            }
+            site.along = facing(site.along, way);
+            let back = (site.at.sub(site.along.scale(station::THROUGH_PORT)), site.along.scale(-1.0), site.h);
+            let from = kept.last().map_or(port_of(0, half), front_of);
+            match leg(from, back, &line_taken) {
+                Ok(found) => {
+                    occupy(&mut line_taken, &found.0);
+                    legs.push(found);
+                    kept.push(site);
+                }
+                Err(_) => spare.push(site),
+            }
+        }
+        // Into the far terminus; where there is no way, the stations before it go one by one.
+        let done = loop {
+            let from = kept.last().map_or(port_of(0, half), front_of);
+            match leg(from, port_of(1, half), &line_taken) {
+                Ok(found) => {
+                    occupy(&mut line_taken, &found.0);
+                    legs.push(found);
+                    break Ok(());
+                }
+                Err(e) => match kept.pop() {
+                    Some(site) => {
+                        spare.push(site);
+                        legs.pop();
+                        line_taken = taken.clone();
+                        for (pts, _) in &legs {
+                            occupy(&mut line_taken, pts);
+                        }
+                    }
+                    None => break Err(e),
+                },
+            }
+        };
+        match done {
+            Ok(()) => {
+                taken = line_taken;
+                lines.push((n, kept, legs));
+            }
+            Err(e) if n == 0 => return Err(format!("local line {} to {}: {e}", hbf(0), hbf(1))),
+            Err(e) => {
+                summary.notes.push(format!("no second local line: {e}"));
+                spare.extend(kept);
+            }
+        }
+    }
+
+    // A branch line to each station left: one track from a bay platform at the nearest station of
+    // a local line, or from platforms of its own beside a terminus; each takes one branch at most.
+    let mut branches: Vec<Branch> = Vec::new();
+    spare.sort_by(|a, b| a.name.cmp(b.name));
+    let junction_at = |j: Junction| match j {
+        Junction::Through(l, i) => lines[l].1[i].at,
+        Junction::Terminus(k) => termini[k].3.at,
+    };
+    for site in spare {
+        let mut junctions: Vec<Junction> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(l, (_, stations, _))| (0..stations.len()).map(move |i| Junction::Through(l, i)))
+            .chain([Junction::Terminus(0), Junction::Terminus(1)])
+            .filter(|j| !branches.iter().any(|b| b.junction == *j))
+            .collect();
+        junctions.sort_by(|a, b| junction_at(*a).sub(site.at).len().total_cmp(&junction_at(*b).sub(site.at).len()));
+        let mut joined = false;
+        let mut why = Vec::new();
+        for junction in junctions.into_iter().take(4) {
+            let (name, end, from) = match junction {
+                Junction::Through(l, i) => {
+                    let j = &lines[l].1[i];
+                    let end = if site.at.sub(j.at).dot(j.along) >= 0.0 { 1.0 } else { -1.0 };
+                    let out_of = j.along.scale(end);
+                    let port = j.at.add(out_of.scale(station::THROUGH_PORT)).add(out_of.right().scale(station::BAY_PORT_SIDE));
+                    (j.name.to_string(), end, (port, out_of, j.h))
+                }
+                Junction::Terminus(k) => {
+                    let (_, out, h, _) = termini[k];
+                    (hbf(k), 1.0, (half_at(k, BRANCH_HALF).add(out.scale(station::END_PORT)), out, h))
+                }
+            };
+            if junction_at(junction).sub(site.at).len() > BRANCH_REACH {
+                why.push(format!("{name} and the others are more than {BRANCH_REACH} away"));
+                break;
+            }
+            let out = facing(site.along, from.0.sub(site.at));
+            let at = snap(site.at.sub(out.scale(station::END_PORT / 2.0)));
+            let to = (at.add(out.scale(station::END_PORT)), out, site.h);
+            // Without the room kept for it as a through station: it is a branch terminus now.
+            let centre = |b: &[f64; 4]| V2::new((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            let mut more: Vec<[f64; 4]> = boxes.iter().copied().filter(|b| centre(b).sub(site.at).len() > 1.0).collect();
+            more.push(station::footprint_end(at, out));
+            let blocked = |x: f64, z: f64| {
+                !s.contains(x, z, 64.0) || taken.contains(&(cell(x), cell(z))) || more.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
+            };
+            let tried = course(s, from, to, &BRANCH, &blocked);
+            if let Err(e) = &tried {
+                why.push(format!("from {name}: {e}"));
+            }
+            if let Ok(leg) = tried {
+                occupy(&mut taken, &leg.0);
+                boxes = more;
+                branches.push(Branch { junction, end, site: site.clone(), at, out, leg });
+                joined = true;
+                break;
+            }
+        }
+        if !joined {
+            summary.notes.push(format!("{} is left out: no line reaches it ({})", site.name, why.join("; ")));
+        }
+    }
+
+    // Now the stations, then the lines between them.
+    let second = lines.iter().any(|(n, _, _)| *n == 1);
+    let mut terminus_ports: [[Option<Port>; 3]; 2] = Default::default();
+    for k in 0..2 {
+        let (_, out, h, _) = termini[k];
+        let name = hbf(k);
+        // Each outer half levels the ground up to the middle one.
+        terminus_ports[k][0] = Some(station::terminus(&mut net, &mut w, half_at(k, 0.0), out, h, &name, 1, beside[k]));
+        if fast.is_ok() {
+            terminus_ports[k][1] = Some(station::terminus(&mut net, &mut w, half_at(k, 1.0), out, h, &name, 5, 0.0));
+        }
+        if second {
+            terminus_ports[k][2] = Some(station::terminus(&mut net, &mut w, half_at(k, 2.0), out, h, &name, 9, -beside[k]));
+        }
+        let site = &termini[k].3;
+        summary.stations.push((name, site.at.x as i32, site.h, site.at.z as i32));
+    }
     let overtaking = match &fast {
         Ok((_, Some(o))) => Some(station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port)),
         _ => None,
     };
+    let mut line_ports: Vec<Vec<(Port, Port)>> = Vec::new();
+    for (n, stations, _) in &lines {
+        let mut ports = Vec::new();
+        for site in stations {
+            ports.push(station::through(&mut net, &mut w, site.at, site.along, site.h, site.name, classes[*n].system));
+            summary.stations.push((site.name.to_string(), site.at.x as i32, site.h, site.at.z as i32));
+        }
+        line_ports.push(ports);
+    }
+    // The branch lines' platforms at both ends.
+    let branch_system = |b: &Branch| match b.junction {
+        Junction::Through(l, _) => classes[lines[l].0].system,
+        Junction::Terminus(_) => LOCAL.system,
+    };
+    let mut branch_ports: Vec<(u64, u64)> = Vec::new();
+    for b in &branches {
+        let system = branch_system(b);
+        let from = match b.junction {
+            Junction::Through(l, i) => {
+                let j = &lines[l].1[i];
+                station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, system)
+            }
+            Junction::Terminus(k) => {
+                let (_, out, h, _) = termini[k];
+                station::branch_end(&mut net, &mut w, half_at(k, BRANCH_HALF), out, h, &hbf(k), system, 13)
+            }
+        };
+        let to = station::branch_end(&mut net, &mut w, b.at, b.out, b.site.h, b.site.name, system, 1);
+        summary.stations.push((b.site.name.to_string(), b.site.at.x as i32, b.site.h, b.site.at.z as i32));
+        branch_ports.push((from, to));
+    }
     // So far every track is a station's: they lie on levelled ground and get their ballast here.
     for track in &net.tracks {
         works::ballast(&mut w, &track.pts);
     }
+
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
-    // Where the local line may not go: along the high-speed line.
-    let mut taken = std::collections::HashSet::new();
     if let Ok((legs, _)) = &fast {
-        // Port by port: the first terminus, the overtaking station's two if there is one, the last.
-        let mut stops = vec![(None, Some(&fast_ports[0]))];
+        let [first, last] = [0, 1].map(|k| terminus_ports[k][1].as_ref().unwrap());
+        let mut stops = vec![(None, Some(first))];
         if let Some((back, front)) = &overtaking {
             stops.push((Some(back), Some(front)));
         }
-        stops.push((Some(&fast_ports[1]), None));
-        let names = if overtaking.is_some() { vec![name(0), OVERTAKING_NAME.to_string(), name(last)] } else { vec![name(0), name(last)] };
+        stops.push((Some(last), None));
+        let names = if overtaking.is_some() { vec![hbf(0), OVERTAKING_NAME.to_string(), hbf(1)] } else { vec![hbf(0), hbf(1)] };
         for (k, (pts, prof)) in legs.iter().enumerate() {
             let (from, to) = (stops[k].1.unwrap(), stops[k + 1].0.unwrap());
             let label = format!("high-speed line {} to {}", names[k], names[k + 1]);
             lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &format!("{}", 5000 + k), &FAST, &towns);
-            occupy(&mut taken, pts);
         }
     }
-    for n in 0..order.len() - 1 {
-        let from = ports[n].1.as_ref().unwrap();
-        let to = ports[n + 1].0.as_ref().unwrap();
-        let blocked = |x: f64, z: f64| {
-            !s.contains(x, z, 64.0)
-                || taken.contains(&(cell(x), cell(z)))
-                || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
-        };
-        let label = format!("line {} to {}", name(order[n]), name(order[n + 1]));
-        let (pts, prof) = course(s, (from.pos, from.dir, from.h), (to.pos, to.dir, to.h), &LOCAL, &blocked)
-            .map_err(|e| format!("{label}: {e}"))?;
-        lay(&mut net, &mut w, &mut summary, label, &pts, &prof, from, to, &format!("{}", 1000 + n), &LOCAL, &towns);
-        // The next stretch keeps clear of this one, so the line never crosses itself.
-        occupy(&mut taken, &pts);
+    for ((n, stations, legs), ports) in lines.iter().zip(&line_ports) {
+        let half = if *n == 0 { 0 } else { 2 };
+        for (i, (pts, prof)) in legs.iter().enumerate() {
+            let from = if i == 0 { terminus_ports[0][half].as_ref().unwrap() } else { &ports[i - 1].1 };
+            let to = if i == stations.len() { terminus_ports[1][half].as_ref().unwrap() } else { &ports[i].0 };
+            let name = |j: usize| if j == 0 { hbf(0) } else if j == stations.len() + 1 { hbf(1) } else { stations[j - 1].name.to_string() };
+            let label = format!("line {} to {}", name(i), name(i + 1));
+            let line_ref = format!("{}", 1000 * (n + 1) + i);
+            lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &line_ref, classes[*n], &towns);
+        }
     }
-    Ok(Ok((net, w, summary)))
+    for (k, (b, &(from, to))) in branches.iter().zip(&branch_ports).enumerate() {
+        let (pts, prof) = &b.leg;
+        let from_name = match b.junction {
+            Junction::Through(l, i) => lines[l].1[i].name.to_string(),
+            Junction::Terminus(k) => hbf(k),
+        };
+        works::line(&mut w, pts, prof, &vec![false; pts.len()]);
+        single_track(&mut net, pts, prof, from, to, &format!("{}", 3000 + k), branch_system(b), BRANCH.block);
+        note_line(&mut summary, format!("branch line {from_name} to {}", b.site.name), pts, prof);
+    }
+    Ok((net, w, summary))
+}
+
+/// Where a branch line leaves the rest of the network: a local line's station (the line and the
+/// station on it), with a bay platform, or a terminus, with platforms of its own beside it.
+#[derive(Clone, Copy, PartialEq)]
+enum Junction {
+    Through(usize, usize),
+    Terminus(usize),
+}
+
+/// Where beside a terminus a branch line's platforms lie, in terminus widths toward the
+/// high-speed line's half: a width the other way.
+const BRANCH_HALF: f64 = -1.0;
+
+/// A branch line: from its `junction` (at the `end` of a through station, +1 its front) to its
+/// own terminus at `at`, the way out `out`.
+struct Branch {
+    junction: Junction,
+    end: f64,
+    site: Site,
+    at: V2,
+    out: V2,
+    leg: (Vec<V2>, Profile),
+}
+
+/// The cosine of the sharpest turn a local line takes at a station: sharper, it would loop around
+/// to enter it.
+const SHARP: f64 = 0.3;
+/// How far a station may lie from the one its branch line leaves.
+const BRANCH_REACH: f64 = 3500.0;
+/// The part of the way between the termini near either end that stations of a local line keep
+/// out of: a station there would make the line double back.
+const BETWEEN: f64 = 0.12;
+
+/// The one track of a branch line along `pts`, from node `start` to node `end`, with block
+/// signals for both ways back to back.
+#[allow(clippy::too_many_arguments)]
+fn single_track(net: &mut Net, pts: &[V2], prof: &Profile, start: u64, end: u64, line_ref: &str, system: System, block: f64) {
+    let n = pts.len();
+    let point = |i: usize| [pts[i].x, prof.y[i], pts[i].z];
+    let mut order: Vec<usize> = (0..n).step_by(POINT_SPACING).collect();
+    if *order.last().unwrap() != n - 1 {
+        order.push(n - 1);
+    }
+    let course = order.iter().map(|&i| point(i)).collect();
+    let track = net.track(tags(&[("railway", "rail"), ("usage", "branch"), ("ref", line_ref)]), course, start, end);
+    let mut k = 1;
+    while (k as f64) * block < n as f64 - block / 2.0 {
+        let at = point(k * block as usize);
+        let (out, back) = (format!("{}", 2 * k - 1), format!("{}", 2 * k));
+        net.signal(track, at, false, Signal::new(system, Role::Main("block"), &out));
+        net.signal(track, at, true, Signal::new(system, Role::Main("block"), &back));
+        k += 1;
+    }
 }
 
 #[cfg(test)]
@@ -579,12 +844,13 @@ mod tests {
     }
 
     #[test]
-    fn three_stations_are_joined_by_two_lines_and_a_high_speed_line() {
+    fn three_stations_are_joined_by_a_high_speed_line_a_local_line_and_a_branch() {
         let (net, works, summary) = demo();
         assert_eq!(summary.stations.len(), 3);
         assert_eq!(summary.lines.len(), 3);
         assert!(summary.lines[0].0.starts_with("high-speed"), "{:?}", summary.notes);
-        assert_eq!(net.stations.len(), 3);
+        // The branch has platforms of its own at the terminus it leaves, named after it.
+        assert_eq!(net.stations.len(), 4);
         assert!(works.len() > 10_000);
     }
 
@@ -605,8 +871,9 @@ mod tests {
                 }
             }
         }
-        // Four buffers and two stabling tracks at each terminus, for each of its two lines.
-        assert_eq!(dead_ends, 24);
+        // Four buffers and two stabling tracks at each terminus, for each of its two lines, and two
+        // buffers at each end of the branch line.
+        assert_eq!(dead_ends, 28);
     }
 
     fn has(tags: &crate::net::Tags, key: &str) -> bool {

@@ -35,12 +35,9 @@ const PLATFORM_TOP: &str = "minecraft:smooth_stone";
 const LAMP_POST: &str = "minecraft:andesite_wall";
 const LAMP: &str = "minecraft:lantern";
 
-/// Where a line joins a station: the middle between its two tracks, the way out, and the nodes
-/// of the track leaving (on the right, going out) and of the one arriving.
+/// Where a line joins a station: the nodes of the track leaving (on the right, going out) and of
+/// the one arriving.
 pub struct Port {
-    pub pos: V2,
-    pub dir: V2,
-    pub h: i32,
     pub out_id: u64,
     pub in_id: u64,
 }
@@ -182,8 +179,8 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
     let (throat, end) = (half + 4.0, half + 4.0 + SWITCH);
     let main_role = |function| if ahead { Role::Combined(function) } else { Role::Main(function) };
     let ids: Vec<u64> = (0..8).map(|_| net.id()).collect();
-    let back = Port { pos: at.sub(a.scale(port)), dir: a.scale(-1.0), h, out_id: ids[0], in_id: ids[1] };
-    let front = Port { pos: at.add(a.scale(port)), dir: a, h, out_id: ids[2], in_id: ids[3] };
+    let back = Port { out_id: ids[0], in_id: ids[1] };
+    let front = Port { out_id: ids[2], in_id: ids[3] };
 
     for (side, start, finish, split, join, refs) in [
         (1.0, back.in_id, front.out_id, ids[4], ids[5], ["2", "1"]),
@@ -224,6 +221,87 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
     (back, front)
 }
 
+/// Across from a through station's middle, where a branch line's single track leaves its bay
+/// platform: a whole number of lattice cells, so the line starts on the lattice.
+pub const BAY_PORT_SIDE: f64 = 64.0;
+/// Where the bay track lies beside the station: a platform's width and its clearances beyond the
+/// outer track.
+const BAY: f64 = OUTER + 5.0 + 2.0 * GAP + 1.0;
+
+/// A bay platform at the through station `at` along `a` (the one `through` built), for a branch
+/// line leaving at its front (`end` +1) or back (-1) end: a track from a buffer in the station's
+/// middle out to the branch's port, `THROUGH_PORT` along and `BAY_PORT_SIDE` across, with a
+/// platform between it and the station's outer track. Returns the node at the port.
+#[allow(clippy::too_many_arguments)]
+pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end: f64, system: System) -> u64 {
+    let f = Frame::new(at, a, h);
+    let (u, v) = (|x: f64| end * x, |y: f64| end * y);
+    let half = PLATFORM / 2.0;
+    let (buffer, port) = (net.id(), net.id());
+    let mut pieces = vec![f.straight(u(2.0), u(half + 4.0), v(BAY))];
+    // A long bend out to the port, which lies clear of the corridor kept along the local line.
+    pieces.extend(f.sway(u(half + 4.0), v(BAY), u(THROUGH_PORT - 16.0), v(BAY_PORT_SIDE)));
+    pieces.push(f.straight(u(THROUGH_PORT - 16.0), u(THROUGH_PORT), v(BAY_PORT_SIDE)));
+    let platform = "5";
+    let tracks = net.chain(rail(&[("service", "siding"), ("railway:track_ref", platform)]), pieces.clone(), buffer, port);
+    let entry_name = format!("{}B", if end > 0.0 { "F" } else { "A" });
+    net.signal(tracks[0], f.at(u(half + 2.0), v(BAY)), false, Signal::new(system, Role::Main("exit"), &format!("N{platform}")));
+    net.signal(tracks[3], f.at(u(THROUGH_PORT - ENTRY_INSIDE), v(BAY_PORT_SIDE)), true, Signal::new(system, Role::Main("entry"), &entry_name));
+    // Trains off the branch run toward the buffer.
+    net.stop(tracks[0], f.at(u(2.0 + HEAD_CLEAR), v(BAY)), true, name, platform);
+    // The platform between the outer track and the bay track, and level ground out to the port.
+    let (lo, hi) = (OUTER + GAP + 0.6, BAY - GAP - 0.6);
+    let side = |y: f64| if end > 0.0 { y } else { -y };
+    let wide = if end > 0.0 { (OUTER, BAY_PORT_SIDE + APRON) } else { (-BAY_PORT_SIDE - APRON, -OUTER) };
+    f.ground(w, (-THROUGH_PORT, THROUGH_PORT), wide, wide, |pu, pv| {
+        let along = end * pu;
+        along >= 4.0 && along <= half && side(pv) > lo && side(pv) < hi
+    });
+    for track in &pieces {
+        crate::works::ballast(w, track);
+    }
+    port
+}
+
+/// Distance from a branch terminus' buffers to its port.
+pub const END_PORT: f64 = 208.0;
+/// The two platform tracks of a branch terminus, either side of its platform.
+const END_TRACK: f64 = 5.0;
+
+/// The terminus of a single-track branch line, its buffers at lattice point `at` and the line
+/// leaving toward `a`: two platform tracks, numbered from `first_ref`, with a platform between, joining into the one track
+/// out. Returns the node at the port.
+#[allow(clippy::too_many_arguments)]
+pub fn branch_end(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, system: System, first_ref: u32) -> u64 {
+    let f = Frame::new(at, a, h);
+    let (stop, platform_end) = (2.0, 4.0 + PLATFORM);
+    let fan = (platform_end + 4.0, platform_end + 4.0 + SWITCH);
+    let (join, port) = (net.id(), net.id());
+    let line = net.track(rail(&[("usage", "branch")]), f.straight(fan.1, END_PORT, 0.0), join, port);
+    net.signal(line, f.at(END_PORT - ENTRY_INSIDE, 0.0), true, Signal::new(system, Role::Main("entry"), "A"));
+    for (k, v) in [(0, -END_TRACK), (1, END_TRACK)] {
+        let refs = (first_ref + k).to_string();
+        let mut pieces = vec![f.straight(stop, fan.0, v)];
+        pieces.extend(f.sway(fan.0, v, fan.1, 0.0));
+        let buffer = net.id();
+        // Trains are assembled on the second: it runs straight along an axis to the buffers.
+        let tags = if k == 1 { rail(&[("railway:track_ref", &refs), ("assembly", "yes")]) } else { rail(&[("railway:track_ref", &refs)]) };
+        let track = net.chain(tags, pieces.clone(), buffer, join)[0];
+        net.signal(track, f.at(platform_end + 2.0, v), false, Signal::new(system, Role::Main("exit"), &format!("N{refs}")));
+        net.stop(track, f.at(stop + HEAD_CLEAR, v), true, name, &refs);
+        for piece in &pieces {
+            crate::works::ballast(w, piece);
+        }
+    }
+    crate::works::ballast(w, &f.straight(fan.1, END_PORT, 0.0));
+    net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
+    let wide = (-END_TRACK - APRON - 3.0, END_TRACK + APRON + 3.0);
+    f.ground(w, (-12.0, END_PORT), wide, wide, |u, v| {
+        (u >= 4.0 && u <= platform_end && v.abs() < END_TRACK - GAP - 0.6) || (u < stop - GAP + 0.5 && u >= -10.0 && v.abs() <= END_TRACK + 3.0)
+    });
+    port
+}
+
 /// A terminus with its buffers at lattice point `at` and the line leaving toward `a`: four
 /// platform tracks, two crossovers so that every one of them is reached from the arriving track
 /// and reaches the departing one, and two stabling tracks beside the platforms.
@@ -242,7 +320,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
     let arrive = (leave.1 + 8.0, leave.1 + 8.0 + CROSSOVER);
     let yard_join = arrive.1 + 12.0;
     let port_at = TERMINUS_PORT;
-    let port = Port { pos: at.add(a.scale(port_at)), dir: a, h, out_id: net.id(), in_id: net.id() };
+    let port = Port { out_id: net.id(), in_id: net.id() };
     let (yard_v, yard2_v) = (OUTER + 8.0, OUTER + 16.0);
 
     let out_start = net.id();
@@ -337,17 +415,23 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
 /// (min x, min z, max x, max z).
 pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
     let (u0, u1) = if terminus { (-40.0, TERMINUS_PORT - 1.0) } else { (1.0 - THROUGH_PORT, THROUGH_PORT - 1.0) };
-    footprint_between(at, a, u0, u1)
+    // A through station is wide enough for a bay platform's track out to its port.
+    footprint_between(at, a, u0, u1, if terminus { 48.0 } else { BAY_PORT_SIDE + 8.0 })
 }
 
 /// The same for an overtaking station with its ports `port` from its middle.
 pub fn footprint_of(at: V2, a: V2, port: f64) -> [f64; 4] {
-    footprint_between(at, a, 1.0 - port, port - 1.0)
+    footprint_between(at, a, 1.0 - port, port - 1.0, 48.0)
 }
 
-fn footprint_between(at: V2, a: V2, u0: f64, u1: f64) -> [f64; 4] {
+/// The same for a branch terminus.
+pub fn footprint_end(at: V2, a: V2) -> [f64; 4] {
+    footprint_between(at, a, -40.0, END_PORT - 1.0, 48.0)
+}
+
+fn footprint_between(at: V2, a: V2, u0: f64, u1: f64, across: f64) -> [f64; 4] {
     let r = a.right();
-    let corners: Vec<V2> = [(u0, -48.0), (u0, 48.0), (u1, -48.0), (u1, 48.0)]
+    let corners: Vec<V2> = [(u0, -across), (u0, across), (u1, -across), (u1, across)]
         .iter()
         .map(|&(u, v)| at.add(a.scale(u)).add(r.scale(v)))
         .collect();
