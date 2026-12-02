@@ -25,6 +25,9 @@ TOP_SLIDE = (624, 640)
 # near y 130 to about 190.
 STRETCH_FROM = (100 - MIN_Y) / 128.0 - 1.5
 STRETCH = 3.0
+# How much of the stretch the land gets by its erosion: all of it where it is little eroded (the
+# mountain ranges), none from moderate erosion on (hills, plains).
+MOUNTAIN_EROSION = [(-1.0, 1.0), (-0.45, 1.0), (-0.2, 0.0), (1.0, 0.0)]
 
 VANILLA = "data/minecraft/"
 
@@ -57,12 +60,24 @@ def main(jar: str, out: str) -> None:
         offset = depth["argument2"]
         if offset != "minecraft:overworld_large_biomes/offset":
             sys.exit(f"depth no longer adds the offset as expected: {offset}")
+        # Only where the land is little eroded, where Minecraft raises its mountain ranges: a hill
+        # on a plain stretched as much would stand up as a needle.
+        mountains = {
+            "type": "minecraft:spline",
+            "spline": {
+                "coordinate": "minecraft:overworld_large_biomes/erosion",
+                "points": [
+                    {"location": location, "value": value, "derivative": 0.0}
+                    for location, value in MOUNTAIN_EROSION
+                ],
+            },
+        }
         depth["argument2"] = {
             "type": "minecraft:add",
             "argument1": offset,
             "argument2": {
                 "type": "minecraft:mul",
-                "argument1": STRETCH - 1.0,
+                "argument1": {"type": "minecraft:mul", "argument1": STRETCH - 1.0, "argument2": mountains},
                 "argument2": {
                     "type": "minecraft:max",
                     "argument1": {"type": "minecraft:add", "argument1": offset, "argument2": -STRETCH_FROM},
