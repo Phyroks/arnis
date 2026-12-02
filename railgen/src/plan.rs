@@ -983,14 +983,15 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         line_ports.push(ports);
     }
     // The branch lines' platforms at both ends.
-    // Single-track branch lines are old: semaphores in the west of the map, the Reichsbahn's Hl
-    // light signals in the east.
+    // Light signals first: H/V on the single-track branch lines, but the easternmost still has
+    // the Reichsbahn's Hl and the westernmost its semaphores.
     let mut xs: Vec<f64> = branches.iter().filter(|b| matches!(b.junction, Junction::Through(..))).map(|b| b.site.at.x).collect();
     xs.sort_by(f64::total_cmp);
-    let east = xs.get(xs.len() / 2).copied().unwrap_or(f64::MAX);
+    let (west, east) = if xs.len() >= 3 { (xs[0], xs[xs.len() - 1]) } else { (f64::NAN, f64::NAN) };
     let branch_system = |b: &Branch| match b.junction {
-        Junction::Through(..) if b.site.at.x >= east => System::Hl,
-        Junction::Through(..) => System::Form,
+        Junction::Through(..) if b.site.at.x == east => System::Hl,
+        Junction::Through(..) if b.site.at.x == west => System::Form,
+        Junction::Through(..) => System::Hv,
         Junction::Terminus(..) => LOCAL.system,
     };
     let junction_system = |b: &Branch| match b.junction {

@@ -242,7 +242,13 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
         let mut pieces = f.sway(u(-end), side * HALF, u(-throat), side * outer);
         pieces.push(f.straight(u(-throat), u(throat), side * outer));
         pieces.extend(f.sway(u(throat), side * outer, u(end), side * HALF));
-        let siding = net.chain(rail(&[("service", "siding"), ("railway:track_ref", refs[1])]), pieces, split, join)[2];
+        let pieces = net.chain(rail(&[("service", "siding"), ("railway:track_ref", refs[1])]), pieces, split, join);
+        let siding = pieces[pieces.len() - 1];
+        // A dwarf shunting signal (Sperrsignal) for moves back out of the side track, where its
+        // straight begins.
+        let straight = pieces[pieces.len() / 2];
+        let dwarf = format!("{}{}", if side > 0.0 { "Ls" } else { "Lt" }, refs[1]);
+        net.signal(straight, f.at(u(-half + 4.0), side * outer), true, Signal::new(system, Role::Shunting, &dwarf));
 
         // Signals are named as on German plans: A and F the entry signals, N and P the exit signals by track.
         let (entry, exit) = if side > 0.0 { ("A", "N") } else { ("F", "P") };
