@@ -289,6 +289,79 @@ fn course(s: &Survey, from: End, to: End, class: &Class, blocked: &dyn Fn(f64, f
     Ok((pts, prof))
 }
 
+/// Where an overtaking station stands: its middle, the way the line runs, its height, and how far
+/// its ports lie from the middle.
+struct Overtaking {
+    at: V2,
+    dir: V2,
+    h: i32,
+    port: f64,
+}
+
+const OVERTAKING_NAME: &str = "Überholbahnhof";
+
+/// The high-speed line from `from` to `to`, kept out of `boxes`: on a long line in two legs through
+/// an overtaking station halfway, which needs a straight a line routed in one piece rarely has;
+/// in one leg where no place for it is found.
+fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec<String>) -> Result<(Vec<(Vec<V2>, Profile)>, Option<Overtaking>), String> {
+    let outside = |boxes: &[[f64; 4]], x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
+    let blocked = |x: f64, z: f64| outside(boxes, x, z);
+    let whole = course(s, from, to, &FAST, &blocked)?;
+    let pts = &whole.0;
+    if pts.len() as f64 >= OVERTAKING_LINE {
+        // Along the line routed in one piece, from its middle outwards, on dry level ground: its
+        // heading the lattice heading nearest the line's there, its ports a whole number of lattice
+        // steps from its middle.
+        let tan = tangents(pts);
+        let n = pts.len();
+        let mut tried = 0;
+        for i in (0..n / 4).step_by(64).flat_map(|k| [n / 2 + k, n / 2 - k]) {
+            let heading = route::heading(tan[i]);
+            let step = V2::new(route::DIRS[heading].0 as f64, route::DIRS[heading].1 as f64).scale(CELL as f64);
+            let dir = step.norm();
+            let port = ((station::OVERTAKING_HALF + 32.0) / step.len()).ceil() * step.len();
+            let at = snap(pts[i]);
+            let Some(h) = overtaking_ground(s, at, dir, port) else { continue };
+            // Each try routes the line twice.
+            tried += 1;
+            if tried > 8 {
+                break;
+            }
+            let mut more = boxes.to_vec();
+            more.push(station::footprint_of(at, dir, port));
+            let blocked = |x: f64, z: f64| outside(&more, x, z);
+            let back = (at.sub(dir.scale(port)), dir.scale(-1.0), h);
+            let front = (at.add(dir.scale(port)), dir, h);
+            let (Ok(first), Ok(second)) = (course(s, from, back, &FAST, &blocked), course(s, front, to, &FAST, &blocked)) else {
+                continue;
+            };
+            notes.push(format!("{OVERTAKING_NAME} at {:.0} {h} {:.0}", at.x, at.z));
+            return Ok((vec![first, second], Some(Overtaking { at, dir, h, port })));
+        }
+        notes.push(format!("no {OVERTAKING_NAME}: no place for it with a way to both ends"));
+    }
+    Ok((vec![whole], None))
+}
+
+/// The height of an overtaking station at `at` along `dir`, if the ground there is dry and level
+/// enough out to `port` either way.
+fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64) -> Option<i32> {
+    let (mut lo, mut hi, mut sum, mut n) = (f64::MAX, f64::MIN, 0.0, 0);
+    let mut u = -port;
+    while u <= port {
+        for v in [-16.0, 0.0, 16.0] {
+            let p = at.add(dir.scale(u)).add(dir.right().scale(v));
+            if !s.contains(p.x, p.z, 64.0) || s.water(p.x, p.z) {
+                return None;
+            }
+            let g = s.ground(p.x, p.z);
+            (lo, hi, sum, n) = (lo.min(g), hi.max(g), sum + g, n + 1);
+        }
+        u += 16.0;
+    }
+    (hi - lo <= SITE_RELIEF as f64).then(|| (sum / n as f64).round() as i32)
+}
+
 fn cell(v: f64) -> i32 {
     (v / CELL as f64).round() as i32
 }
@@ -305,6 +378,10 @@ fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
         }
     }
 }
+
+/// Shortest high-speed line, in blocks, that gets an overtaking station halfway: in life they lie 15 to 19 km
+/// apart.
+const OVERTAKING_LINE: f64 = 3000.0;
 
 /// Builds a line along `pts` between two ports and notes it in the summary.
 #[allow(clippy::too_many_arguments)]
@@ -397,10 +474,8 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
     let through_box = |site: &Site| station::footprint(site.at, site.along, false);
     let fast = {
         let boxes: Vec<[f64; 4]> = boxes.iter().copied().chain(found[1..last].iter().map(through_box)).collect();
-        let blocked =
-            |x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
         let end = |k: usize| (fast_at[k].add(ends[k].1.scale(station::TERMINUS_PORT)), ends[k].1, ends[k].2);
-        course(s, end(0), end(1), &FAST, &blocked)
+        fast_line(s, end(0), end(1), &boxes, &mut summary.notes)
     };
     if let Err(e) = &fast {
         summary.notes.push(format!("no high-speed line: {e}"));
@@ -409,7 +484,8 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
     // The stations between, in the order of the line: those on the local line's side.
     let mut order = vec![0];
     for i in 1..last {
-        let served = fast.as_ref().map_or(true, |(pts, _)| {
+        let served = fast.as_ref().map_or(true, |(legs, _)| {
+            let pts: Vec<V2> = legs.iter().flat_map(|(pts, _)| pts.iter().copied()).collect();
             let near = |k: &usize| pts[*k].sub(found[i].at).len();
             let k = (1..pts.len() - 1).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap();
             let across = found[i].at.sub(pts[k]).dot(pts[k + 1].sub(pts[k - 1]).norm().right());
@@ -448,6 +524,11 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
         summary.stations.push((name(i), site.at.x as i32, site.h, site.at.z as i32));
     }
 
+    // The overtaking station of the high-speed line.
+    let overtaking = match &fast {
+        Ok((_, Some(o))) => Some(station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port)),
+        _ => None,
+    };
     // So far every track is a station's: they lie on levelled ground and get their ballast here.
     for track in &net.tracks {
         works::ballast(&mut w, &track.pts);
@@ -455,10 +536,20 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
     // Where the local line may not go: along the high-speed line.
     let mut taken = std::collections::HashSet::new();
-    if let Ok((pts, prof)) = &fast {
-        let label = format!("high-speed line {} to {}", name(0), name(last));
-        lay(&mut net, &mut w, &mut summary, label, pts, prof, &fast_ports[0], &fast_ports[1], "5000", &FAST, &towns);
-        occupy(&mut taken, pts);
+    if let Ok((legs, _)) = &fast {
+        // Port by port: the first terminus, the overtaking station's two if there is one, the last.
+        let mut stops = vec![(None, Some(&fast_ports[0]))];
+        if let Some((back, front)) = &overtaking {
+            stops.push((Some(back), Some(front)));
+        }
+        stops.push((Some(&fast_ports[1]), None));
+        let names = if overtaking.is_some() { vec![name(0), OVERTAKING_NAME.to_string(), name(last)] } else { vec![name(0), name(last)] };
+        for (k, (pts, prof)) in legs.iter().enumerate() {
+            let (from, to) = (stops[k].1.unwrap(), stops[k + 1].0.unwrap());
+            let label = format!("high-speed line {} to {}", names[k], names[k + 1]);
+            lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &format!("{}", 5000 + k), &FAST, &towns);
+            occupy(&mut taken, pts);
+        }
     }
     for n in 0..order.len() - 1 {
         let from = ports[n].1.as_ref().unwrap();

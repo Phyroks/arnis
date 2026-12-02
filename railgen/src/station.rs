@@ -141,10 +141,44 @@ fn between_tracks(v: f64) -> bool {
 /// overtaking track branches off each to the right, and a platform lies between each pair.
 /// Returns the ports toward `-a` and toward `+a`.
 pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, system: System) -> (Port, Port) {
+    let layout = Passing { half: PLATFORM / 2.0, outer: OUTER, port: THROUGH_PORT, platforms: true, system, ahead: false };
+    passing(net, w, at, a, h, name, &layout)
+}
+
+/// Length of an overtaking station's loops where they run straight beside the line: 0.85 to 1 km
+/// in life, measured on the high-speed line Erfurt–Leipzig/Halle; about a quarter here, as all of
+/// the map.
+const LOOP: f64 = 240.0;
+/// From an overtaking station's middle to the far end of its switches.
+pub const OVERTAKING_HALF: f64 = LOOP / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + 36.0;
+
+/// An overtaking station on a high-speed line (Überholbahnhof) at lattice point `at`, the line
+/// running along `a`: beside each of its tracks a loop where a slow train waits for a fast one, no
+/// platforms, Ks signals each announcing the next. Its ports lie `port` from the middle.
+pub fn overtaking(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64) -> (Port, Port) {
+    let layout = Passing { half: LOOP / 2.0, outer: HALF + TRACK_SPACING, port, platforms: false, system: System::Ks, ahead: true };
+    passing(net, w, at, a, h, "", &layout)
+}
+
+/// How a station the line passes through is laid out.
+struct Passing {
+    /// Half the length of the side tracks where they run straight.
+    half: f64,
+    /// How far from the middle the side tracks lie.
+    outer: f64,
+    port: f64,
+    /// Platforms and stops between the tracks, or none.
+    platforms: bool,
+    system: System,
+    /// Whether its signals announce the next ones.
+    ahead: bool,
+}
+
+fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layout: &Passing) -> (Port, Port) {
+    let &Passing { half, outer, port, platforms, system, ahead } = layout;
     let f = Frame::new(at, a, h);
-    let half = PLATFORM / 2.0;
     let (throat, end) = (half + 4.0, half + 4.0 + SWITCH);
-    let port = THROUGH_PORT;
+    let main_role = |function| if ahead { Role::Combined(function) } else { Role::Main(function) };
     let ids: Vec<u64> = (0..8).map(|_| net.id()).collect();
     let back = Port { pos: at.sub(a.scale(port)), dir: a.scale(-1.0), h, out_id: ids[0], in_id: ids[1] };
     let front = Port { pos: at.add(a.scale(port)), dir: a, h, out_id: ids[2], in_id: ids[3] };
@@ -163,22 +197,27 @@ pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, 
         );
         net.node(main, split, f.at(u(-end), side * HALF));
         net.node(main, join, f.at(u(end), side * HALF));
-        let mut pieces = f.sway(u(-end), side * HALF, u(-throat), side * OUTER);
-        pieces.push(f.straight(u(-throat), u(throat), side * OUTER));
-        pieces.extend(f.sway(u(throat), side * OUTER, u(end), side * HALF));
+        let mut pieces = f.sway(u(-end), side * HALF, u(-throat), side * outer);
+        pieces.push(f.straight(u(-throat), u(throat), side * outer));
+        pieces.extend(f.sway(u(throat), side * outer, u(end), side * HALF));
         let siding = net.chain(rail(&[("service", "siding"), ("railway:track_ref", refs[1])]), pieces, split, join)[2];
 
         // Signals are named as on German plans: A and F the entry signals, N and P the exit signals by track.
         let (entry, exit) = if side > 0.0 { ("A", "N") } else { ("F", "P") };
-        net.signal(main, f.at(u(-port + ENTRY_INSIDE), side * HALF), false, Signal::new(system, Role::Main("entry"), entry));
-        net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[0])));
-        net.signal(siding, f.at(u(half + 2.0), side * OUTER), false, Signal::new(system, Role::Main("exit"), &format!("{exit}{}", refs[1])));
-        net.stop(main, f.at(0.0, side * HALF), false, name, refs[0]);
-        net.stop(siding, f.at(0.0, side * OUTER), false, name, refs[1]);
+        net.signal(main, f.at(u(-port + ENTRY_INSIDE), side * HALF), false, Signal::new(system, main_role("entry"), entry));
+        let (main_exit, siding_exit) = (format!("{exit}{}", refs[0]), format!("{exit}{}", refs[1]));
+        net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, main_role("exit"), &main_exit));
+        net.signal(siding, f.at(u(half + 2.0), side * outer), false, Signal::new(system, main_role("exit"), &siding_exit));
+        if platforms {
+            net.stop(main, f.at(0.0, side * HALF), false, name, refs[0]);
+            net.stop(siding, f.at(0.0, side * outer), false, name, refs[1]);
+        }
     }
-    net.station(at, name);
-    let wide = (-OUTER - APRON, OUTER + APRON);
-    f.ground(w, (-port, port), wide, wide, |u, v| u.abs() <= half && between_tracks(v));
+    if platforms {
+        net.station(at, name);
+    }
+    let wide = (-outer - APRON, outer + APRON);
+    f.ground(w, (-port, port), wide, wide, |u, v| platforms && u.abs() <= half && between_tracks(v));
     (back, front)
 }
 
@@ -294,8 +333,17 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
 /// The level ground a station takes up, as a box the lines of other stations keep out of:
 /// (min x, min z, max x, max z).
 pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
-    let r = a.right();
     let (u0, u1) = if terminus { (-40.0, TERMINUS_PORT - 1.0) } else { (1.0 - THROUGH_PORT, THROUGH_PORT - 1.0) };
+    footprint_between(at, a, u0, u1)
+}
+
+/// The same for an overtaking station with its ports `port` from its middle.
+pub fn footprint_of(at: V2, a: V2, port: f64) -> [f64; 4] {
+    footprint_between(at, a, 1.0 - port, port - 1.0)
+}
+
+fn footprint_between(at: V2, a: V2, u0: f64, u1: f64) -> [f64; 4] {
+    let r = a.right();
     let corners: Vec<V2> = [(u0, -48.0), (u0, 48.0), (u1, -48.0), (u1, 48.0)]
         .iter()
         .map(|&(u, v)| at.add(a.scale(u)).add(r.scale(v)))
