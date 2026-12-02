@@ -558,7 +558,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let mut legs: Vec<(Vec<V2>, Profile)> = Vec::new();
         let mut line_taken = taken.clone();
         let next_of: Vec<V2> = (0..stations.len()).map(|i| stations.get(i + 1).map_or(termini[1].0, |s| s.at)).collect();
-        for (i, mut site) in stations.into_iter().enumerate() {
+        for (i, site) in stations.into_iter().enumerate() {
             // Facing the way from the station before it to the one after, so the line runs straight in.
             let prev = kept.last().map_or(termini[0].0, |s: &Site| s.at);
             let way = next_of[i].sub(prev);
@@ -567,8 +567,8 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                 spare.push(site);
                 continue;
             }
-            // Turned along that way where the ground allows it and it keeps clear of the lines so far.
-            let turned_site = turned(s, site.clone(), way);
+            // Along either axis where the ground allows it and it keeps clear of the lines so far:
+            // the one the line gets there shorter by, with the way on to the next one.
             let clear = |site: &Site| {
                 let b = station::footprint(site.at, site.along, false);
                 let mut z = b[1];
@@ -583,19 +583,33 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                 }
                 free
             };
-            if clear(&turned_site) {
-                site = turned_site;
-            }
-            site.along = facing(site.along, way);
-            let back = (site.at.sub(site.along.scale(station::THROUGH_PORT)), site.along.scale(-1.0), site.h);
+            let across = V2::new(site.along.z.abs(), site.along.x.abs());
+            let options: Vec<Site> = [Some(site.clone()), strip(s, site.at, across).map(|o| Site { h: site.h, name: site.name, ..o })]
+                .into_iter()
+                .flatten()
+                .filter(|o| clear(o))
+                .map(|mut o| {
+                    o.along = facing(o.along, way);
+                    o
+                })
+                .collect();
             let from = kept.last().map_or(port_of(0, half), front_of);
-            match leg(from, back, &line_taken) {
-                Ok(found) => {
+            let best = options
+                .into_iter()
+                .filter_map(|o| {
+                    let back = (o.at.sub(o.along.scale(station::THROUGH_PORT)), o.along.scale(-1.0), o.h);
+                    let found = leg(from, back, &line_taken).ok()?;
+                    let on = front_of(&o).0.sub(next_of[i]).len();
+                    Some((found.0.len() as f64 + on, o, found))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match best {
+                Some((_, o, found)) => {
                     occupy(&mut line_taken, &found.0);
                     legs.push(found);
-                    kept.push(site);
+                    kept.push(o);
                 }
-                Err(_) => spare.push(site),
+                None => spare.push(site),
             }
         }
         // Into the far terminus; where there is no way, the stations before it go one by one.
