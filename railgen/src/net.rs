@@ -191,7 +191,8 @@ impl Net {
             ("railway", "stop"),
             ("train", "yes"),
             ("name", station),
-            ("local_ref", platform),
+            // The importer names the Create station after it: "Neustadt Hbf Gleis 5".
+            ("local_ref", &format!("Gleis {platform}")),
         ]);
         self.feature(track, pos, tags);
     }
