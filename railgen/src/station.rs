@@ -293,7 +293,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
 /// (min x, min z, max x, max z).
 pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
     let r = a.right();
-    let (u0, u1) = if terminus { (-40.0, 255.0) } else { (-(PLATFORM / 2.0 + SWITCH + 23.0), PLATFORM / 2.0 + SWITCH + 23.0) };
+    let (u0, u1) = if terminus { (-40.0, TERMINUS_PORT - 1.0) } else { (1.0 - THROUGH_PORT, THROUGH_PORT - 1.0) };
     let corners: Vec<V2> = [(u0, -48.0), (u0, 48.0), (u1, -48.0), (u1, 48.0)]
         .iter()
         .map(|&(u, v)| at.add(a.scale(u)).add(r.scale(v)))
@@ -307,10 +307,13 @@ pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
 }
 
 /// Distance from a through station's middle to its ports, and from a terminus' buffers to its.
-pub const THROUGH_PORT: f64 = PLATFORM / 2.0 + 4.0 + SWITCH + 20.0;
-pub const TERMINUS_PORT: f64 = 256.0;
+pub const THROUGH_PORT: f64 = PLATFORM / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + ENTRY_TO_SWITCH;
+pub const TERMINUS_PORT: f64 = 336.0;
 /// How far inside its port a station's entry signal stands.
 pub const ENTRY_INSIDE: f64 = 12.0;
+/// From an entry signal to the first switch behind it. On German lines a median 370 m (measured on
+/// OpenStreetMap, lines 5919 and 6340); the map is built at about a quarter of that.
+const ENTRY_TO_SWITCH: f64 = 88.0;
 /// Width of a terminus' level ground, and so the distance between two side by side: a multiple of
 /// the lattice lines are routed on, with room beside the stabling tracks.
 pub const TERMINUS_WIDTH: f64 = 64.0;

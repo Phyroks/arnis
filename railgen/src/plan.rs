@@ -13,8 +13,10 @@ use crate::works::{self, Works};
 const CELL: i32 = 16;
 /// Steepest gradient of a line.
 const GRADE: f64 = 0.03;
-/// Radius of a line's curves where there is room, in blocks.
-const RADIUS: f64 = 160.0;
+/// Radius of a line's curves where there is room, in blocks. Measured on German lines
+/// (OpenStreetMap, 2026-12): an old main line bends no tighter than about 1 km, a high-speed
+/// line no tighter than about 4 km; the map is built at about a quarter of that.
+const RADIUS: f64 = 240.0;
 /// How far a line looks either way to even out the ground under it.
 const WINDOW: usize = 48;
 /// Blocks between the points of a track as written.
@@ -253,11 +255,12 @@ struct Class {
 }
 
 /// The line from station to station: it follows the ground and bends where that saves building.
-/// An older line: H/V signals, long blocks, distant signals of their own.
-const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, barriers: false, system: System::Hv, block: 384.0, braking: 192.0 };
+/// An older line: H/V signals, blocks of 2 km in life and distant signals of their own 1 km
+/// before each main signal, as measured.
+const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, barriers: false, system: System::Hv, block: 512.0, braking: 256.0 };
 /// The high-speed line between the two termini: wide curves, gentle gradients, and it would
 /// rather bridge and tunnel than turn. Ks signals, each announcing the next.
-const FAST: Class = Class { radius: 480.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
+const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
 /// How far from a station a high-speed line is walled against its noise.
 const EARSHOT: f64 = 700.0;
 /// How far one line keeps from another, in lattice cells.
@@ -307,8 +310,10 @@ fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
 #[allow(clippy::too_many_arguments)]
 fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class, towns: &[V2]) {
     // Fast trains are loud: barriers wherever the line passes within earshot of a station.
-    let barrier: Vec<bool> =
-        pts.iter().map(|p| class.barriers && towns.iter().any(|t| t.sub(*p).len() < EARSHOT)).collect();
+    // On the line measured, half of all barriers stand on its viaducts.
+    let barrier: Vec<bool> = (0..pts.len())
+        .map(|i| class.barriers && (prof.kind[i] == Kind::Bridge || towns.iter().any(|t| t.sub(pts[i]).len() < EARSHOT)))
+        .collect();
     works::line(w, pts, prof, &barrier);
     tracks(net, pts, prof, from, to, line_ref, class);
     let count = |kind: Kind| {
@@ -507,6 +512,46 @@ mod tests {
         }
         // Four buffers and two stabling tracks at each terminus, for each of its two lines.
         assert_eq!(dead_ends, 24);
+    }
+
+    fn has(tags: &crate::net::Tags, key: &str) -> bool {
+        tags.iter().any(|(k, _)| *k == key)
+    }
+
+    #[test]
+    fn the_two_lines_never_cross() {
+        let (net, _, summary) = demo();
+        let line = |fast: bool| -> Vec<V2> {
+            net.tracks
+                .iter()
+                .filter(|t| t.tags.iter().any(|(k, v)| *k == "ref" && (v == "5000") == fast))
+                .flat_map(|t| t.pts.iter().map(|p| V2::new(p[0], p[2])))
+                .collect()
+        };
+        let termini: Vec<V2> =
+            [0, summary.stations.len() - 1].iter().map(|&i| V2::new(summary.stations[i].1 as f64, summary.stations[i].3 as f64)).collect();
+        let local = line(false);
+        // Away from the termini, where they run side by side into the station.
+        for p in line(true).iter().filter(|p| termini.iter().all(|t| t.sub(**p).len() > 400.0)) {
+            let nearest = local.iter().map(|q| q.sub(*p).len()).fold(f64::MAX, f64::min);
+            assert!(nearest > 16.0, "the lines meet at {} {}", p.x, p.z);
+        }
+    }
+
+    #[test]
+    fn each_line_is_signalled_in_its_system() {
+        let (net, _, _) = demo();
+        let count = |key: &str, value: &str| net.features.iter().filter(|f| f.tags.iter().any(|(k, v)| *k == key && v == value)).count();
+        // The high-speed line and the termini in Ks, each signal announcing the next.
+        assert!(count("railway:signal:combined", "DE-ESO:ks") > 0);
+        // The local line in H/V, with distant signals of their own.
+        assert!(count("railway:signal:main", "DE-ESO:hp") > 0);
+        let alone = net.features.iter().filter(|f| has(&f.tags, "railway:signal:distant") && !has(&f.tags, "railway:signal:main")).count();
+        assert!(alone > 0);
+        // Two stabling tracks with a shunting signal each, at both halves of both termini.
+        assert_eq!(count("railway:signal:minor", "DE-ESO:sh"), 8);
+        // The four exit signals of each half hang from a signal bridge.
+        assert_eq!(count("railway:signal:position", "bridge"), 16);
     }
 
     #[test]

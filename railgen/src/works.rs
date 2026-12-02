@@ -78,7 +78,8 @@ const STEEL: &str = "minecraft:red_nether_bricks";
 const STEEL_POST: &str = "minecraft:red_nether_brick_wall";
 const HANGER: &str = "minecraft:chain";
 
-const TUBE: &str = "minecraft:light_gray_concrete";
+const ARCH_RING: &str = "minecraft:polished_andesite";
+const TUBE: &str ="minecraft:light_gray_concrete";
 const PORTAL_STONE: &str = "minecraft:smooth_sandstone";
 const WALKWAY: &str = "minecraft:smooth_stone";
 /// Length from which a tunnel is a concrete tube.
@@ -163,8 +164,12 @@ impl Design {
                 let radius = (half * half + rise * rise) / (2.0 * rise);
                 let from_crown = s as f64 + 0.5 - half;
                 let drop = radius - (radius * radius - from_crown * from_crown).max(0.0).sqrt();
-                // Solid from the arch up to the deck.
-                w.set(x, z, rail - 3 - drop.floor() as i32, rail - 2, self.pier());
+                // Solid from the arch up to the deck; a stone arch shows its ring of dressed stone.
+                let soffit = rail - 3 - drop.floor() as i32;
+                w.set(x, z, soffit, rail - 2, self.pier());
+                if self == Design::Stone {
+                    w.set(x, z, soffit, soffit, ARCH_RING);
+                }
             }
             Design::Truss => w.set(x, z, rail - 2, rail - 2, STEEL),
             Design::Tied => w.set(x, z, rail - 3, rail - 2, CONCRETE),
