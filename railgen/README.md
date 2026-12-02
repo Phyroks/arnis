@@ -14,6 +14,14 @@ signals. It shares only the `create_rails.json` format with arnis, none of its c
 
 `cargo run --release -- --demo <folder>` plans on made-up hills, without a game.
 
+## Terrain
+
+`terrain/make_datapack.py <minecraft 1.20.1 jar> <out folder>` builds the datapack
+`railgen_terrain`: Minecraft's "large biomes" terrain with mountains three times as tall above
+y 100 and the world up to y 704, plains and valleys as they were. Put it into a new world's
+`datapacks` before the world is first opened, with the world type "Large Biomes". The pack is
+built from the jar's own files, so none of them are kept here.
+
 ## What is where
 
 - `survey.rs`: the terrain as the game's generator reports it.
