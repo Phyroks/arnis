@@ -301,6 +301,8 @@ struct Overtaking {
 }
 
 const OVERTAKING_NAME: &str = "Überholbahnhof";
+/// How much longer the high-speed line may get by running through its overtaking station.
+const DETOUR: f64 = 1.15;
 
 /// The high-speed line from `from` to `to`, kept out of `boxes`: on a long line in two legs through
 /// an overtaking station halfway, which needs a straight a line routed in one piece rarely has;
@@ -317,6 +319,7 @@ fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec
         let tan = tangents(pts);
         let n = pts.len();
         let mut tried = 0;
+        let mut best: Option<(usize, Vec<(Vec<V2>, Profile)>, Overtaking)> = None;
         for i in (0..n / 4).step_by(64).flat_map(|k| [n / 2 + k, n / 2 - k]) {
             let heading = route::heading(tan[i]);
             let step = V2::new(route::DIRS[heading].0 as f64, route::DIRS[heading].1 as f64).scale(CELL as f64);
@@ -337,10 +340,20 @@ fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec
             let (Ok(first), Ok(second)) = (course(s, from, back, &FAST, &blocked), course(s, front, to, &FAST, &blocked)) else {
                 continue;
             };
-            notes.push(format!("{OVERTAKING_NAME} at {:.0} {h} {:.0}", at.x, at.z));
-            return Ok((vec![first, second], Some(Overtaking { at, dir, h, port })));
+            let length = first.0.len() + second.0.len() + 2 * port as usize;
+            if best.as_ref().is_none_or(|(l, _, _)| length < *l) {
+                best = Some((length, vec![first, second], Overtaking { at, dir, h, port }));
+            }
         }
-        notes.push(format!("no {OVERTAKING_NAME}: no place for it with a way to both ends"));
+        // The shortest way through one; none where every one makes a long detour.
+        match best {
+            Some((length, legs, o)) if length as f64 <= DETOUR * pts.len() as f64 => {
+                notes.push(format!("{OVERTAKING_NAME} at {:.0} {} {:.0}", o.at.x, o.h, o.at.z));
+                return Ok((legs, Some(o)));
+            }
+            Some(_) => notes.push(format!("no {OVERTAKING_NAME}: every place for it makes a long detour")),
+            None => notes.push(format!("no {OVERTAKING_NAME}: no place for it with a way to both ends")),
+        }
     }
     Ok((vec![whole], None))
 }
