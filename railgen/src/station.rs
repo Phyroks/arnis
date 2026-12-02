@@ -264,9 +264,9 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
         for departing in [true, false] {
             // "Backward" is against the way the track is drawn.
             let function = if departing { "exit" } else { "entry" };
-            // On one signal bridge across all four tracks.
+            // The exit signals hang from one signal bridge across all four tracks.
             let sign_name = format!("{}{platform}", if departing { "N" } else { "ZU" });
-            let sign = Signal { bridge: true, ..Signal::new(System::Ks, Role::Main(function), &sign_name) };
+            let sign = Signal { bridge: departing, ..Signal::new(System::Ks, Role::Main(function), &sign_name) };
             net.signal(track, f.at(platform_end + 2.0, v), departing != outward, sign);
         }
         net.stop(track, f.at(stop + PLATFORM / 2.0, v), name, platform);

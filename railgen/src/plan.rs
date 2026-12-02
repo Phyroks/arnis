@@ -244,6 +244,8 @@ struct Class {
     /// What bridges, tunnels and water cost the route, against open line on level ground.
     structure_cost: f64,
     water_cost: f64,
+    /// Whether the line has noise barriers where it passes a station's town.
+    barriers: bool,
     system: System,
     /// Blocks between block signals, and from a distant signal to its main signal.
     block: f64,
@@ -252,10 +254,12 @@ struct Class {
 
 /// The line from station to station: it follows the ground and bends where that saves building.
 /// An older line: H/V signals, long blocks, distant signals of their own.
-const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, system: System::Hv, block: 384.0, braking: 192.0 };
+const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, barriers: false, system: System::Hv, block: 384.0, braking: 192.0 };
 /// The high-speed line between the two termini: wide curves, gentle gradients, and it would
 /// rather bridge and tunnel than turn. Ks signals, each announcing the next.
-const FAST: Class = Class { radius: 480.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, system: System::Ks, block: 256.0, braking: 256.0 };
+const FAST: Class = Class { radius: 480.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
+/// How far from a station a high-speed line is walled against its noise.
+const EARSHOT: f64 = 700.0;
 /// How far one line keeps from another, in lattice cells.
 const CLEAR: i32 = 2;
 
@@ -301,8 +305,11 @@ fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
 
 /// Builds a line along `pts` between two ports and notes it in the summary.
 #[allow(clippy::too_many_arguments)]
-fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class) {
-    works::line(w, pts, prof);
+fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class, towns: &[V2]) {
+    // Fast trains are loud: barriers wherever the line passes within earshot of a station.
+    let barrier: Vec<bool> =
+        pts.iter().map(|p| class.barriers && towns.iter().any(|t| t.sub(*p).len() < EARSHOT)).collect();
+    works::line(w, pts, prof, &barrier);
     tracks(net, pts, prof, from, to, line_ref, class);
     let count = |kind: Kind| {
         let runs: Vec<_> = prof.runs().into_iter().filter(|r| r.2 == kind).collect();
@@ -436,11 +443,12 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
         summary.stations.push((name(i), site.at.x as i32, site.h, site.at.z as i32));
     }
 
+    let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
     // Where the local line may not go: along the high-speed line.
     let mut taken = std::collections::HashSet::new();
     if let Ok((pts, prof)) = &fast {
         let label = format!("high-speed line {} to {}", name(0), name(last));
-        lay(&mut net, &mut w, &mut summary, label, pts, prof, &fast_ports[0], &fast_ports[1], "5000", &FAST);
+        lay(&mut net, &mut w, &mut summary, label, pts, prof, &fast_ports[0], &fast_ports[1], "5000", &FAST, &towns);
         occupy(&mut taken, pts);
     }
     for n in 0..order.len() - 1 {
@@ -454,7 +462,7 @@ fn attempt(s: &Survey, found: Vec<Site>, notes: Vec<String>) -> Result<Result<(N
         let label = format!("line {} to {}", name(order[n]), name(order[n + 1]));
         let (pts, prof) = course(s, (from.pos, from.dir, from.h), (to.pos, to.dir, to.h), &LOCAL, &blocked)
             .map_err(|e| format!("{label}: {e}"))?;
-        lay(&mut net, &mut w, &mut summary, label, &pts, &prof, from, to, &format!("{}", 1000 + n), &LOCAL);
+        lay(&mut net, &mut w, &mut summary, label, &pts, &prof, from, to, &format!("{}", 1000 + n), &LOCAL, &towns);
         // The next stretch keeps clear of this one, so the line never crosses itself.
         occupy(&mut taken, &pts);
     }

@@ -91,6 +91,17 @@ fn vault(off: f64) -> i32 {
     3 + ((radius * radius - off * off).max(0.0).sqrt() + 0.5).floor() as i32
 }
 
+/// Noise barriers: how far from the line's middle they stand (clear of the bed), their height
+/// over the rail, the blocks from post to post, and how deep a cutting needs none.
+const BARRIER_OFF: f64 = BED + 1.2;
+const BARRIER_HEIGHT: i32 = 3;
+const BARRIER_BAY: usize = 5;
+const BARRIER_CUTTING: f64 = 3.0;
+const BARRIER_FOOT: &str = "minecraft:light_gray_concrete";
+const BARRIER_PANEL: &str = "minecraft:green_terracotta";
+const BARRIER_POST: &str = "minecraft:polished_andesite";
+const BARRIER_GLASS: &str = "minecraft:light_gray_stained_glass";
+
 /// What a bridge looks like, after what it crosses.
 #[derive(Clone, Copy, PartialEq)]
 enum Design {
@@ -328,7 +339,9 @@ impl Works {
 }
 
 /// Everything a double-track line along `pts` (a block apart) with heights `prof` stands on.
-pub fn line(w: &mut Works, pts: &[V2], prof: &Profile) {
+///
+/// `barrier` says for each point whether the line has noise barriers there.
+pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool]) {
     let n = pts.len();
     let tan = tangents(pts);
     let runs = prof.runs();
@@ -451,15 +464,12 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile) {
             (block(q.x), block(q.z))
         };
         for side in [-EDGE, EDGE] {
-            let mut last = at(first, side);
-            for (k, &part) in bridge.parts.iter().enumerate() {
-                let (i, (x, z)) = (first + k, at(first + k, side));
-                // A step across a corner takes the block between along.
-                if x != last.0 && z != last.1 {
-                    bridge.design.edge(w, last.0, z, rail_at(i), part, tan[i]);
+            for (x, z, i) in beside(pts, &tan, first, first + bridge.parts.len() - 1, side) {
+                bridge.design.edge(w, x, z, rail_at(i), bridge.parts[i - first], tan[i]);
+                // A noise barrier on a bridge is of glass, over the parapet.
+                if barrier[i] && bridge.design != Design::Truss {
+                    w.set(x, z, rail_at(i) + 1, rail_at(i) + 2, BARRIER_GLASS);
                 }
-                bridge.design.edge(w, x, z, rail_at(i), part, tan[i]);
-                last = (x, z);
             }
         }
         // A truss's two sides are joined over the trains where its posts stand.
@@ -474,4 +484,48 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile) {
             }
         }
     }
+
+    // Noise barriers beside the bed: a concrete footing down to the ground, panels between
+    // posts over it. In a cutting the ground itself keeps the noise in.
+    let mut i = 0;
+    while i < n {
+        let walled = |i: usize| barrier[i] && prof.kind[i] == Kind::Open && prof.y[i] - prof.ground[i] > -BARRIER_CUTTING;
+        if !walled(i) {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i + 1 < n && walled(i + 1) {
+            i += 1;
+        }
+        for side in [-BARRIER_OFF, BARRIER_OFF] {
+            for (x, z, k) in beside(pts, &tan, from, i, side) {
+                let rail = rail_at(k);
+                w.fill(x, z, rail, BARRIER_FOOT, BARRIER_FOOT, 8);
+                w.set(x, z, rail + 1, rail + BARRIER_HEIGHT, if k % BARRIER_BAY == 0 { BARRIER_POST } else { BARRIER_PANEL });
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The blocks that a line `v` beside the course's middle passes from point `a` through `b`,
+/// each with its point. A step across a corner takes the block between along, so what is built
+/// on them has no gaps.
+fn beside(pts: &[V2], tan: &[V2], a: usize, b: usize, v: f64) -> Vec<(i32, i32, usize)> {
+    let at = |i: usize| {
+        let q = pts[i].add(V2::new(0.5, 0.5)).add(tan[i].right().scale(v));
+        (block(q.x), block(q.z))
+    };
+    let mut out = Vec::new();
+    let mut last = at(a);
+    for i in a..=b {
+        let (x, z) = at(i);
+        if x != last.0 && z != last.1 {
+            out.push((last.0, z, i));
+        }
+        out.push((x, z, i));
+        last = (x, z);
+    }
+    out
 }
