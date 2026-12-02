@@ -272,11 +272,12 @@ const BAY: f64 = OUTER + 5.0 + 2.0 * GAP + 1.0;
 /// A bay platform at the through station `at` along `a` (the one `through` built), for a branch
 /// line leaving at its front (`end` +1) or back (-1) end: a track from a buffer in the station's
 /// middle out to the branch's port, `THROUGH_PORT` along and `BAY_PORT_SIDE` across, with a
-/// platform between it and the station's outer track. Returns the node at the port.
+/// platform between it and the station's outer track, on the `side` of the station toward the
+/// branch (+1 right of `a`). Returns the node at the port.
 #[allow(clippy::too_many_arguments)]
-pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end: f64, system: System) -> u64 {
+pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end: f64, side: f64, system: System) -> u64 {
     let f = Frame::new(at, a, h);
-    let (u, v) = (|x: f64| end * x, |y: f64| end * y);
+    let (u, v) = (|x: f64| end * x, |y: f64| side * y);
     let half = PLATFORM / 2.0;
     let (buffer, port) = (net.id(), net.id());
     let mut pieces = vec![f.straight(u(2.0), u(half + 4.0), v(BAY))];
@@ -292,11 +293,11 @@ pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end:
     net.stop(tracks[0], f.at(u(2.0 + HEAD_CLEAR), v(BAY)), true, name, platform);
     // The platform between the outer track and the bay track, and level ground out to the port.
     let (lo, hi) = (OUTER + GAP + 0.6, BAY - GAP - 0.6);
-    let side = |y: f64| if end > 0.0 { y } else { -y };
-    let wide = if end > 0.0 { (OUTER, BAY_PORT_SIDE + APRON) } else { (-BAY_PORT_SIDE - APRON, -OUTER) };
+    let across = |y: f64| side * y;
+    let wide = if side > 0.0 { (OUTER, BAY_PORT_SIDE + APRON) } else { (-BAY_PORT_SIDE - APRON, -OUTER) };
     f.ground(w, (-THROUGH_PORT, THROUGH_PORT), wide, wide, |pu, pv| {
         let along = end * pu;
-        along >= 4.0 && along <= half && side(pv) > lo && side(pv) < hi
+        along >= 4.0 && along <= half && across(pv) > lo && across(pv) < hi
     });
     for track in &pieces {
         crate::works::ballast(w, track);

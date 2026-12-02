@@ -779,17 +779,19 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let mut why = Vec::new();
         for junction in junctions.into_iter().take(6) {
             let double = matches!(junction, Junction::Terminus(..));
-            let (name, end, from) = match junction {
+            let (name, end, side, from) = match junction {
                 Junction::Through(l, i) => {
                     let j = &lines[l].1[i];
                     let end = if site.at.sub(j.at).dot(j.along) >= 0.0 { 1.0 } else { -1.0 };
                     let out_of = j.along.scale(end);
-                    let port = j.at.add(out_of.scale(station::THROUGH_PORT)).add(out_of.right().scale(station::BAY_PORT_SIDE));
-                    (j.name.to_string(), end, (port, out_of, j.h))
+                    // On the side of the station the branch goes to, so it need not cross the line.
+                    let side = if site.at.sub(j.at).dot(j.along.right()) >= 0.0 { 1.0 } else { -1.0 };
+                    let port = j.at.add(out_of.scale(station::THROUGH_PORT)).add(j.along.right().scale(side * station::BAY_PORT_SIDE));
+                    (j.name.to_string(), end, side, (port, out_of, j.h))
                 }
                 Junction::Terminus(k, n) => {
                     let (_, out, h, _) = termini[k];
-                    (hbf(k), 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::TERMINUS_PORT)), out, h))
+                    (hbf(k), 1.0, 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::TERMINUS_PORT)), out, h))
                 }
             };
             if branches.iter().any(|b| b.junction == junction && b.end == end) {
@@ -819,7 +821,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             if let Ok(leg) = tried {
                 occupy(&mut taken, &leg.0);
                 boxes = more;
-                branches.push(Branch { junction, end, site: site.clone(), at, out, leg });
+                branches.push(Branch { junction, end, side, site: site.clone(), at, out, leg });
                 joined = true;
                 break;
             }
@@ -879,7 +881,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let ends = match b.junction {
             Junction::Through(l, i) => {
                 let j = &lines[l].1[i];
-                let from = station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, system);
+                let from = station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, b.side, system);
                 let to = station::branch_end(&mut net, &mut w, b.at, b.out, b.site.h, b.site.name, system, 1);
                 BranchEnds::Single(from, to)
             }
@@ -973,6 +975,8 @@ const BRANCH_HALVES: [f64; 2] = [-1.0, 3.0];
 struct Branch {
     junction: Junction,
     end: f64,
+    /// Which side of the through station its bay lies on, +1 right of the station's axis.
+    side: f64,
     site: Site,
     at: V2,
     out: V2,
