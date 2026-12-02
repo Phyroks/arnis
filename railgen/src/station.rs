@@ -159,6 +159,47 @@ pub fn overtaking(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64
     passing(net, w, at, a, h, "", &layout)
 }
 
+/// From a crossover station's middle to the far end of its crossovers.
+pub const CROSSOVER_HALF: f64 = 8.0 + CROSSOVER + 16.0 + ENTRY_INSIDE;
+
+/// A crossover station on a high-speed line (Überleitstelle) at lattice point `at`, the line
+/// running along `a`: two crossovers, one each way, so that a train can change to the other track
+/// round a blockage; a Ks signal before them on each track. Its ports lie `port` from the middle.
+pub fn crossover(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64) -> (Port, Port) {
+    let f = Frame::new(at, a, h);
+    let ids: Vec<u64> = (0..4).map(|_| net.id()).collect();
+    let back = Port { out_id: ids[0], in_id: ids[1] };
+    let front = Port { out_id: ids[2], in_id: ids[3] };
+    let rail_tags = || rail(&[("usage", "main")]);
+    // The track toward +a on the right, the one back on the left.
+    let fwd = net.track(rail_tags(), f.straight(-port, port, HALF), back.in_id, front.out_id);
+    let bwd = net.track(rail_tags(), f.straight(port, -port, -HALF), front.in_id, back.out_id);
+    // Each drawn the way trains take it: off the track toward +a near the back, off the one back
+    // near the front.
+    for (from_track, to_track, (u0, u1), (v0, v1)) in [
+        (fwd, bwd, (-8.0 - CROSSOVER, -8.0), (HALF, -HALF)),
+        (bwd, fwd, (8.0 + CROSSOVER, 8.0), (-HALF, HALF)),
+    ] {
+        let (a_id, b_id) = (net.id(), net.id());
+        net.node(from_track, a_id, f.at(u0, v0));
+        net.node(to_track, b_id, f.at(u1, v1));
+        let pieces = f.sway(u0, v0, u1, v1);
+        for piece in &pieces {
+            crate::works::ballast(w, piece);
+        }
+        net.chain(rail(&[("service", "crossover")]), pieces, a_id, b_id);
+    }
+    net.signal(fwd, f.at(-CROSSOVER_HALF + 4.0, HALF), false, Signal::new(System::Ks, Role::Combined("entry"), "A"));
+    net.signal(bwd, f.at(CROSSOVER_HALF - 4.0, -HALF), false, Signal::new(System::Ks, Role::Combined("entry"), "F"));
+    let wide = (-HALF - APRON, HALF + APRON);
+    f.ground(w, (-port, port), wide, wide, |_, _| false);
+    for track in [fwd, bwd] {
+        let pts = net.tracks[track].pts.clone();
+        crate::works::ballast(w, &pts);
+    }
+    (back, front)
+}
+
 /// How a station the line passes through is laid out.
 struct Passing {
     /// Half the length of the side tracks where they run straight.

@@ -294,91 +294,150 @@ fn course(s: &Survey, from: End, to: End, class: &Class, blocked: &dyn Fn(f64, f
     Ok((pts, prof))
 }
 
-/// Where an overtaking station stands: its middle, the way the line runs, its height, and how far
-/// its ports lie from the middle.
-struct Overtaking {
+/// A station on a high-speed line: what it is, its middle, the way the line runs, its height,
+/// and how far its ports lie from the middle.
+struct Stop {
+    kind: StopKind,
     at: V2,
     dir: V2,
     h: i32,
     port: f64,
 }
 
-const OVERTAKING_NAME: &str = "Überholbahnhof";
-/// How much longer the high-speed line may get by running through its overtaking station.
-const DETOUR: f64 = 1.15;
+#[derive(Clone, Copy, PartialEq)]
+enum StopKind {
+    Overtaking,
+    Crossover,
+}
 
-/// The high-speed line from `from` to `to`, kept out of `boxes`: on a long line in two legs through
-/// an overtaking station halfway, which needs a straight a line routed in one piece rarely has;
-/// in one leg where no place for it is found.
-fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec<String>) -> Result<(Vec<(Vec<V2>, Profile)>, Option<Overtaking>), String> {
+impl StopKind {
+    fn name(self) -> &'static str {
+        match self {
+            StopKind::Overtaking => "Überholbahnhof",
+            StopKind::Crossover => "Überleitstelle",
+        }
+    }
+}
+
+/// How much longer the high-speed line may get by running through its stations.
+const DETOUR: f64 = 1.2;
+/// Blocks along a high-speed line from one of its stations to the next.
+const STOP_EVERY: f64 = 1600.0;
+
+/// The high-speed line from `from` to `to`, kept out of `boxes`, in legs between stations on the
+/// way: every `STOP_EVERY` blocks along it in turn an overtaking station and a crossover station.
+/// They need straights the line routed in one piece rarely has, so they are placed along that
+/// line first, each on dry level ground, and the line is routed through them; one with no way to
+/// it, or that would make a long detour, is left out.
+fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec<String>) -> Result<(Vec<(Vec<V2>, Profile)>, Vec<Stop>), String> {
     let outside = |boxes: &[[f64; 4]], x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
     let blocked = |x: f64, z: f64| outside(boxes, x, z);
     let whole = course(s, from, to, &FAST, &blocked)?;
     let pts = &whole.0;
-    if pts.len() as f64 >= OVERTAKING_LINE {
-        // Along the line routed in one piece, from its middle outwards, on dry level ground: its
-        // heading the lattice heading nearest the line's there, its ports a whole number of lattice
-        // steps from its middle.
-        let tan = tangents(pts);
-        let n = pts.len();
+    let n = pts.len();
+    let count = (n as f64 / STOP_EVERY).floor() as usize;
+    if count == 0 {
+        return Ok((vec![whole], Vec::new()));
+    }
+    let tan = tangents(pts);
+    let mut more = boxes.to_vec();
+    let mut stops: Vec<Stop> = Vec::new();
+    let mut legs: Vec<(Vec<V2>, Profile)> = Vec::new();
+    let mut length = 0usize;
+    for j in 1..=count {
+        let kind = if j % 2 == 1 { StopKind::Overtaking } else { StopKind::Crossover };
+        let half = match kind {
+            StopKind::Overtaking => station::OVERTAKING_HALF,
+            StopKind::Crossover => station::CROSSOVER_HALF,
+        };
+        let target = n * j / (count + 1);
+        let reach = n / (2 * (count + 1));
+        let from_here = stops.last().map_or(from, |o: &Stop| (o.at.add(o.dir.scale(o.port)), o.dir, o.h));
         let mut tried = 0;
-        let mut best: Option<(usize, Vec<(Vec<V2>, Profile)>, Overtaking)> = None;
-        for i in (0..n / 4).step_by(64).flat_map(|k| [n / 2 + k, n / 2 - k]) {
+        let mut placed = None;
+        let mut no_ground = 0;
+        for i in (0..reach).step_by(48).flat_map(|k| [target + k, target.saturating_sub(k)]) {
+            let i = i.min(n - 1);
             let heading = route::heading(tan[i]);
             let step = V2::new(route::DIRS[heading].0 as f64, route::DIRS[heading].1 as f64).scale(CELL as f64);
             let dir = step.norm();
-            let port = ((station::OVERTAKING_HALF + 32.0) / step.len()).ceil() * step.len();
+            let port = ((half + 32.0) / step.len()).ceil() * step.len();
             let at = snap(pts[i]);
-            let Some(h) = overtaking_ground(s, at, dir, port) else { continue };
-            // Each try routes the line twice.
-            tried += 1;
-            if tried > 8 {
-                break;
-            }
-            let mut more = boxes.to_vec();
-            more.push(station::footprint_of(at, dir, port));
-            let blocked = |x: f64, z: f64| outside(&more, x, z);
-            let back = (at.sub(dir.scale(port)), dir.scale(-1.0), h);
-            let front = (at.add(dir.scale(port)), dir, h);
-            let (Ok(first), Ok(second)) = (course(s, from, back, &FAST, &blocked), course(s, front, to, &FAST, &blocked)) else {
+            let Some(h) = overtaking_ground(s, at, dir, port, whole.1.y[i]) else {
+                no_ground += 1;
                 continue;
             };
-            let length = first.0.len() + second.0.len() + 2 * port as usize;
-            if best.as_ref().is_none_or(|(l, _, _)| length < *l) {
-                best = Some((length, vec![first, second], Overtaking { at, dir, h, port }));
+            tried += 1;
+            if tried > 4 {
+                break;
+            }
+            let mut with = more.clone();
+            with.push(station::footprint_of(at, dir, port));
+            let blocked = |x: f64, z: f64| outside(&with, x, z);
+            let back = (at.sub(dir.scale(port)), dir.scale(-1.0), h);
+            if let Ok(leg) = course(s, from_here, back, &FAST, &blocked) {
+                placed = Some((Stop { kind, at, dir, h, port }, leg, with));
+                break;
             }
         }
-        // The shortest way through one; none where every one makes a long detour.
-        match best {
-            Some((length, legs, o)) if length as f64 <= DETOUR * pts.len() as f64 => {
-                notes.push(format!("{OVERTAKING_NAME} at {:.0} {} {:.0}", o.at.x, o.h, o.at.z));
-                return Ok((legs, Some(o)));
+        match placed {
+            Some((stop, leg, with)) => {
+                length += leg.0.len() + 2 * stop.port as usize;
+                notes.push(format!("{} at {:.0} {} {:.0}", stop.kind.name(), stop.at.x, stop.h, stop.at.z));
+                stops.push(stop);
+                legs.push(leg);
+                more = with;
             }
-            Some(_) => notes.push(format!("no {OVERTAKING_NAME}: every place for it makes a long detour")),
-            None => notes.push(format!("no {OVERTAKING_NAME}: no place for it with a way to both ends")),
+            None => notes.push(format!(
+                "no {} near {:.0} {:.0}: {no_ground} places off level ground, {} with no way to them",
+                kind.name(), pts[target].x, pts[target].z, tried.min(4)
+            )),
         }
     }
-    Ok((vec![whole], None))
+    // On to the far end; where there is no way, the stations before it go one by one.
+    loop {
+        let from_here = stops.last().map_or(from, |o: &Stop| (o.at.add(o.dir.scale(o.port)), o.dir, o.h));
+        let blocked = |x: f64, z: f64| outside(&more, x, z);
+        match course(s, from_here, to, &FAST, &blocked) {
+            Ok(leg) if (length + leg.0.len()) as f64 <= DETOUR * n as f64 => {
+                legs.push(leg);
+                return Ok((legs, stops));
+            }
+            _ if !stops.is_empty() => {
+                // Without its stations rather than through them on a long detour.
+                notes.push("the high-speed line runs without its stations: through them it would make a long detour".to_string());
+                return Ok((vec![whole], Vec::new()));
+            }
+            Ok(leg) => {
+                legs.push(leg);
+                return Ok((legs, stops));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
-/// The height of an overtaking station at `at` along `dir`, if the ground there is dry and level
+/// The height of an overtaking station at `at` along `dir`, on a line at `line` there, if the ground is dry and near
 /// enough out to `port` either way.
-fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64) -> Option<i32> {
-    let (mut lo, mut hi, mut sum, mut n) = (f64::MAX, f64::MIN, 0.0, 0);
+fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64, line: f64) -> Option<i32> {
+    // At the height the line has there, on an embankment or in a cutting no deeper than
+    // `STOP_EARTHWORKS`.
+    let h = line.round();
     let mut u = -port;
     while u <= port {
         for v in [-16.0, 0.0, 16.0] {
             let p = at.add(dir.scale(u)).add(dir.right().scale(v));
-            if !s.contains(p.x, p.z, 64.0) || s.water(p.x, p.z) {
+            if !s.contains(p.x, p.z, 64.0) || s.water(p.x, p.z) || (s.ground(p.x, p.z) - h).abs() > STOP_EARTHWORKS {
                 return None;
             }
-            let g = s.ground(p.x, p.z);
-            (lo, hi, sum, n) = (lo.min(g), hi.max(g), sum + g, n + 1);
         }
         u += 16.0;
     }
-    (hi - lo <= SITE_RELIEF as f64).then(|| (sum / n as f64).round() as i32)
+    Some(h as i32)
 }
+
+/// How far an overtaking or crossover station may lie above or below the ground.
+const STOP_EARTHWORKS: f64 = 12.0;
 
 /// Where a line leaves a through station toward the far terminus.
 fn front_of(site: &Site) -> End {
@@ -401,10 +460,6 @@ fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
         }
     }
 }
-
-/// Shortest high-speed line, in blocks, that gets an overtaking station halfway: in life they lie 15 to 19 km
-/// apart.
-const OVERTAKING_LINE: f64 = 3000.0;
 
 /// Builds a line along `pts` between two ports and notes it in the summary.
 #[allow(clippy::too_many_arguments)]
@@ -488,7 +543,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         .collect();
     // Beyond the first local line's half, on the far side from the high-speed line, room for the
     // platforms of a branch line.
-    boxes.extend((0..2).map(|k| station::footprint_end(half_at(k, BRANCH_HALF), termini[k].1)));
+    boxes.extend((0..2).flat_map(|k| BRANCH_HALVES.map(|n| station::footprint(half_at(k, n), termini[k].1, true))));
     boxes.extend(middle.iter().map(|site| station::footprint(site.at, site.along, false)));
 
     // The high-speed line first: it takes the straightest way, the local lines keep clear of it.
@@ -498,11 +553,11 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     }
     let mut taken = std::collections::HashSet::new();
     let fast_pts: Vec<V2> = match &fast {
-        Ok((legs, overtaking)) => {
+        Ok((legs, stops)) => {
             for (pts, _) in legs {
                 occupy(&mut taken, pts);
             }
-            if let Some(o) = overtaking {
+            for o in stops {
                 boxes.push(station::footprint_of(o.at, o.dir, o.port));
             }
             legs.iter().flat_map(|(pts, _)| pts.iter().copied()).collect()
@@ -651,25 +706,27 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     }
 
     // A branch line to each station left: one track from a bay platform at the nearest station of
-    // a local line, or from platforms of its own beside a terminus; each takes one branch at most.
+    // a local line, or double track from a half of its own beside a terminus to a terminus of its
+    // own; each junction takes one at most.
     let mut branches: Vec<Branch> = Vec::new();
     spare.sort_by(|a, b| a.name.cmp(b.name));
     let junction_at = |j: Junction| match j {
         Junction::Through(l, i) => lines[l].1[i].at,
-        Junction::Terminus(k) => termini[k].3.at,
+        Junction::Terminus(k, _) => termini[k].3.at,
     };
     for site in spare {
         let mut junctions: Vec<Junction> = lines
             .iter()
             .enumerate()
             .flat_map(|(l, (_, stations, _))| (0..stations.len()).map(move |i| Junction::Through(l, i)))
-            .chain([Junction::Terminus(0), Junction::Terminus(1)])
+            .chain((0..2).flat_map(|k| (0..BRANCH_HALVES.len()).map(move |n| Junction::Terminus(k, n))))
             .filter(|j| !branches.iter().any(|b| b.junction == *j))
             .collect();
         junctions.sort_by(|a, b| junction_at(*a).sub(site.at).len().total_cmp(&junction_at(*b).sub(site.at).len()));
         let mut joined = false;
         let mut why = Vec::new();
         for junction in junctions.into_iter().take(4) {
+            let double = matches!(junction, Junction::Terminus(..));
             let (name, end, from) = match junction {
                 Junction::Through(l, i) => {
                     let j = &lines[l].1[i];
@@ -678,9 +735,9 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                     let port = j.at.add(out_of.scale(station::THROUGH_PORT)).add(out_of.right().scale(station::BAY_PORT_SIDE));
                     (j.name.to_string(), end, (port, out_of, j.h))
                 }
-                Junction::Terminus(k) => {
+                Junction::Terminus(k, n) => {
                     let (_, out, h, _) = termini[k];
-                    (hbf(k), 1.0, (half_at(k, BRANCH_HALF).add(out.scale(station::END_PORT)), out, h))
+                    (hbf(k), 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::TERMINUS_PORT)), out, h))
                 }
             };
             if junction_at(junction).sub(site.at).len() > BRANCH_REACH {
@@ -688,16 +745,19 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                 break;
             }
             let out = facing(site.along, from.0.sub(site.at));
-            let at = snap(site.at.sub(out.scale(station::END_PORT / 2.0)));
-            let to = (at.add(out.scale(station::END_PORT)), out, site.h);
+            // A double-track branch ends at a terminus like the main ones, a single track at a
+            // small one.
+            let port = if double { station::TERMINUS_PORT } else { station::END_PORT };
+            let at = snap(site.at.sub(out.scale(port / 2.0)));
+            let to = (at.add(out.scale(port)), out, site.h);
             // Without the room kept for it as a through station: it is a branch terminus now.
             let centre = |b: &[f64; 4]| V2::new((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
             let mut more: Vec<[f64; 4]> = boxes.iter().copied().filter(|b| centre(b).sub(site.at).len() > 1.0).collect();
-            more.push(station::footprint_end(at, out));
+            more.push(if double { station::footprint(at, out, true) } else { station::footprint_end(at, out) });
             let blocked = |x: f64, z: f64| {
                 !s.contains(x, z, 64.0) || taken.contains(&(cell(x), cell(z))) || more.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
             };
-            let tried = course(s, from, to, &BRANCH, &blocked);
+            let tried = course(s, from, to, if double { &LOCAL } else { &BRANCH }, &blocked);
             if let Err(e) = &tried {
                 why.push(format!("from {name}: {e}"));
             }
@@ -731,9 +791,18 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let site = &termini[k].3;
         summary.stations.push((name, site.at.x as i32, site.h, site.at.z as i32));
     }
-    let overtaking = match &fast {
-        Ok((_, Some(o))) => Some(station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port)),
-        _ => None,
+    let fast_stops: Vec<(Port, Port, &'static str)> = match &fast {
+        Ok((_, stops)) => stops
+            .iter()
+            .map(|o| {
+                let (back, front) = match o.kind {
+                    StopKind::Overtaking => station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port),
+                    StopKind::Crossover => station::crossover(&mut net, &mut w, o.at, o.dir, o.h, o.port),
+                };
+                (back, front, o.kind.name())
+            })
+            .collect(),
+        Err(_) => Vec::new(),
     };
     let mut line_ports: Vec<Vec<(Port, Port)>> = Vec::new();
     for (n, stations, _) in &lines {
@@ -747,24 +816,28 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     // The branch lines' platforms at both ends.
     let branch_system = |b: &Branch| match b.junction {
         Junction::Through(l, _) => classes[lines[l].0].system,
-        Junction::Terminus(_) => LOCAL.system,
+        Junction::Terminus(..) => LOCAL.system,
     };
-    let mut branch_ports: Vec<(u64, u64)> = Vec::new();
+    let mut branch_ports: Vec<BranchEnds> = Vec::new();
     for b in &branches {
         let system = branch_system(b);
-        let from = match b.junction {
+        let ends = match b.junction {
             Junction::Through(l, i) => {
                 let j = &lines[l].1[i];
-                station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, system)
+                let from = station::bay(&mut net, &mut w, j.at, j.along, j.h, j.name, b.end, system);
+                let to = station::branch_end(&mut net, &mut w, b.at, b.out, b.site.h, b.site.name, system, 1);
+                BranchEnds::Single(from, to)
             }
-            Junction::Terminus(k) => {
+            Junction::Terminus(k, n) => {
                 let (_, out, h, _) = termini[k];
-                station::branch_end(&mut net, &mut w, half_at(k, BRANCH_HALF), out, h, &hbf(k), system, 13)
+                let first_ref = 13 + 4 * n as u32;
+                let from = station::terminus(&mut net, &mut w, half_at(k, BRANCH_HALVES[n]), out, h, &hbf(k), first_ref, 0.0);
+                let to = station::terminus(&mut net, &mut w, b.at, b.out, b.site.h, &format!("{} Hbf", b.site.name), 1, 0.0);
+                BranchEnds::Double(from, to)
             }
         };
-        let to = station::branch_end(&mut net, &mut w, b.at, b.out, b.site.h, b.site.name, system, 1);
         summary.stations.push((b.site.name.to_string(), b.site.at.x as i32, b.site.h, b.site.at.z as i32));
-        branch_ports.push((from, to));
+        branch_ports.push(ends);
     }
     // So far every track is a station's: they lie on levelled ground and get their ballast here.
     for track in &net.tracks {
@@ -775,11 +848,13 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     if let Ok((legs, _)) = &fast {
         let [first, last] = [0, 1].map(|k| terminus_ports[k][1].as_ref().unwrap());
         let mut stops = vec![(None, Some(first))];
-        if let Some((back, front)) = &overtaking {
+        let mut names = vec![hbf(0)];
+        for (back, front, name) in &fast_stops {
             stops.push((Some(back), Some(front)));
+            names.push(name.to_string());
         }
         stops.push((Some(last), None));
-        let names = if overtaking.is_some() { vec![hbf(0), OVERTAKING_NAME.to_string(), hbf(1)] } else { vec![hbf(0), hbf(1)] };
+        names.push(hbf(1));
         for (k, (pts, prof)) in legs.iter().enumerate() {
             let (from, to) = (stops[k].1.unwrap(), stops[k + 1].0.unwrap());
             let label = format!("high-speed line {} to {}", names[k], names[k + 1]);
@@ -797,15 +872,24 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &line_ref, classes[*n], &towns);
         }
     }
-    for (k, (b, &(from, to))) in branches.iter().zip(&branch_ports).enumerate() {
+    for (k, (b, ends)) in branches.iter().zip(&branch_ports).enumerate() {
         let (pts, prof) = &b.leg;
         let from_name = match b.junction {
             Junction::Through(l, i) => lines[l].1[i].name.to_string(),
-            Junction::Terminus(k) => hbf(k),
+            Junction::Terminus(k, _) => hbf(k),
         };
-        works::line(&mut w, pts, prof, &vec![false; pts.len()], works::BED_SINGLE);
-        single_track(&mut net, pts, prof, from, to, &format!("{}", 3000 + k), branch_system(b), BRANCH.block);
-        note_line(&mut summary, format!("branch line {from_name} to {}", b.site.name), pts, prof);
+        let line_ref = format!("{}", 3000 + k);
+        match ends {
+            BranchEnds::Single(from, to) => {
+                works::line(&mut w, pts, prof, &vec![false; pts.len()], works::BED_SINGLE);
+                single_track(&mut net, pts, prof, *from, *to, &line_ref, branch_system(b), BRANCH.block);
+                note_line(&mut summary, format!("branch line {from_name} to {}", b.site.name), pts, prof);
+            }
+            BranchEnds::Double(from, to) => {
+                let label = format!("double-track branch {from_name} to {} Hbf", b.site.name);
+                lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &line_ref, &LOCAL, &towns);
+            }
+        }
     }
     Ok((net, w, summary))
 }
@@ -815,12 +899,19 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
 #[derive(Clone, Copy, PartialEq)]
 enum Junction {
     Through(usize, usize),
-    Terminus(usize),
+    /// A terminus and which of its branch halves.
+    Terminus(usize, usize),
 }
 
-/// Where beside a terminus a branch line's platforms lie, in terminus widths toward the
-/// high-speed line's half: a width the other way.
-const BRANCH_HALF: f64 = -1.0;
+/// The ports a branch line runs between: nodes of its one track, or ports of two termini.
+enum BranchEnds {
+    Single(u64, u64),
+    Double(Port, Port),
+}
+
+/// Where beside a terminus double-track branch lines get halves of their own, in terminus widths
+/// toward the high-speed line's half: outside the local lines' halves on either side.
+const BRANCH_HALVES: [f64; 2] = [-1.0, 3.0];
 
 /// A branch line: from its `junction` (at the `end` of a through station, +1 its front) to its
 /// own terminus at `at`, the way out `out`.
@@ -879,8 +970,9 @@ mod tests {
         assert_eq!(summary.stations.len(), 3);
         assert_eq!(summary.lines.len(), 3);
         assert!(summary.lines[0].0.starts_with("high-speed"), "{:?}", summary.notes);
-        // The branch has platforms of its own at the terminus it leaves, named after it.
-        assert_eq!(net.stations.len(), 4);
+        // Each terminus a station, the branch's own one too.
+        assert_eq!(net.stations.len(), 3);
+        assert!(summary.lines.iter().any(|l| l.0.starts_with("double-track branch")), "{:?}", summary.lines);
         assert!(works.len() > 10_000);
     }
 
@@ -901,9 +993,9 @@ mod tests {
                 }
             }
         }
-        // Four buffers and two stabling tracks at each terminus, for each of its two lines, and two
-        // buffers at each end of the branch line.
-        assert_eq!(dead_ends, 28);
+        // Four buffers and two stabling tracks at each half of a terminus: two halves at each of the
+        // two main termini, and one at each end of the double-track branch.
+        assert_eq!(dead_ends, 36);
     }
 
     fn has(tags: &crate::net::Tags, key: &str) -> bool {
@@ -940,10 +1032,10 @@ mod tests {
         assert!(count("railway:signal:main", "DE-ESO:hp") > 0);
         let alone = net.features.iter().filter(|f| has(&f.tags, "railway:signal:distant") && !has(&f.tags, "railway:signal:main")).count();
         assert!(alone > 0);
-        // Two stabling tracks with a shunting signal each, at both halves of both termini.
-        assert_eq!(count("railway:signal:minor", "DE-ESO:sh"), 8);
+        // Two stabling tracks with a shunting signal each, at each of the six terminus halves.
+        assert_eq!(count("railway:signal:minor", "DE-ESO:sh"), 12);
         // The four exit signals of each half hang from a signal bridge.
-        assert_eq!(count("railway:signal:position", "bridge"), 16);
+        assert_eq!(count("railway:signal:position", "bridge"), 24);
     }
 
     #[test]
