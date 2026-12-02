@@ -21,15 +21,18 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: railgen <world folder> [--stations N] [--branches N] [--spacing BLOCKS]
        railgen --demo <folder> [--stations N] [--branches N] [--spacing BLOCKS]
+       railgen --catenary <world folder>
 
 Reads rail_survey.json from the world folder (written by /cor survey) and writes
 rail_works.json and create_rails.json into it. --demo plans on made-up hills instead
-and writes their survey too.";
+and writes their survey too. --catenary only plans the overhead line, for the network in
+create_rails.json there.";
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut dir = None;
     let mut demo = false;
+    let mut wires_only = false;
     let mut options = plan::Options { stations: 3, spacing: 900.0, branches: 0 };
     while let Some(arg) = args.next() {
         let mut number = |what: &str| -> Result<f64, String> {
@@ -37,6 +40,7 @@ fn run() -> Result<(), String> {
         };
         match arg.as_str() {
             "--demo" => demo = true,
+            "--catenary" => wires_only = true,
             "--stations" => options.stations = number("--stations")? as usize,
             "--spacing" => options.spacing = number("--spacing")?,
             "--branches" => options.branches = number("--branches")? as usize,
@@ -49,6 +53,13 @@ fn run() -> Result<(), String> {
         }
     }
     let dir = dir.ok_or(USAGE)?;
+    if wires_only {
+        let net = net::Net::load(&dir)?;
+        let wires = catenary::plan(&net);
+        wires.write(&dir).map_err(|e| format!("{}: {e}", catenary::FILE_NAME))?;
+        println!("overhead line: {} masts for {} tracks, written to {}", wires.masts(), net.tracks.len(), dir.display());
+        return Ok(());
+    }
     if options.stations < 2 {
         return Err("a network needs at least 2 stations".into());
     }

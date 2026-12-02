@@ -271,6 +271,43 @@ impl Net {
     }
 }
 
+impl Net {
+    /// The tracks and features of a `create_rails.json` written earlier: enough to plan the
+    /// overhead line of a network already built.
+    pub fn load(dir: &Path) -> Result<Net, String> {
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).map_err(|e| format!("{FILE_NAME}: {e}"))?;
+        let root: Value = serde_json::from_str(&text).map_err(|e| format!("{FILE_NAME}: {e}"))?;
+        let tags_of = |v: &Value| -> Tags {
+            v.as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (&*Box::leak(k.clone().into_boxed_str()), v.as_str().unwrap_or_default().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut net = Net::default();
+        for t in root["tracks"].as_array().ok_or("no tracks")? {
+            let pts: Vec<[f64; 3]> = t["segments"][0]
+                .as_array()
+                .ok_or("a track without points")?
+                .iter()
+                .map(|p| [p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0), p[2].as_f64().unwrap_or(0.0)])
+                .collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let id = t["way"].as_u64().unwrap_or(0);
+            net.tracks.push(Track { id, tags: tags_of(&t["tags"]), pts, nodes: Vec::new() });
+        }
+        for f in root["features"].as_array().ok_or("no features")? {
+            let pos = [f["x"].as_f64().unwrap_or(0.0), f["y"].as_f64().unwrap_or(0.0), f["z"].as_f64().unwrap_or(0.0)];
+            net.features.push(Feature { id: f["id"].as_u64().unwrap_or(0), pos, tags: tags_of(&f["tags"]), way: 0 });
+        }
+        Ok(net)
+    }
+}
+
 /// How far along a course the point nearest to `p` lies.
 pub fn along(pts: &[[f64; 3]], p: &[f64; 3]) -> f64 {
     let (mut best, mut at, mut walked) = (f64::MAX, 0.0, 0.0);
