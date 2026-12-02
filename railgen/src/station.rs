@@ -147,7 +147,7 @@ pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, 
 /// Length of an overtaking station's loops where they run straight beside the line: 0.85 to 1 km
 /// in life, measured on the high-speed line Erfurt–Leipzig/Halle; about a quarter here, as all of
 /// the map.
-const LOOP: f64 = 240.0;
+const LOOP: f64 = 160.0;
 /// From an overtaking station's middle to the far end of its switches.
 pub const OVERTAKING_HALF: f64 = LOOP / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + 36.0;
 

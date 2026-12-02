@@ -421,23 +421,45 @@ fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec
 /// enough out to `port` either way.
 fn overtaking_ground(s: &Survey, at: V2, dir: V2, port: f64, line: f64) -> Option<i32> {
     // At the height the line has there, on an embankment or in a cutting no deeper than
-    // `STOP_EARTHWORKS`.
-    let h = line.round();
+    // `STOP_FILL` or `STOP_CUT`.
+    // The line's own height where the ground allows it, else the middle of the ground there: the
+    // line through it is routed anew and finds its way to that height.
+    let mut ground = Vec::new();
+    let mut wet = 0;
     let mut u = -port;
     while u <= port {
         for v in [-16.0, 0.0, 16.0] {
             let p = at.add(dir.scale(u)).add(dir.right().scale(v));
-            if !s.contains(p.x, p.z, 64.0) || s.water(p.x, p.z) || (s.ground(p.x, p.z) - h).abs() > STOP_EARTHWORKS {
+            if !s.contains(p.x, p.z, 64.0) {
                 return None;
             }
+            // A brook under it is filled; a lake is not.
+            wet += usize::from(s.water(p.x, p.z));
+            ground.push(s.ground(p.x, p.z));
         }
         u += 16.0;
     }
-    Some(h as i32)
+    if wet * 4 > ground.len() {
+        if std::env::var("RAILGEN_DEBUG").is_ok() {
+            eprintln!("stop at {:.0} {:.0}: wet {wet} of {}", at.x, at.z, ground.len());
+        }
+        return None;
+    }
+    ground.sort_by(f64::total_cmp);
+    let middle = ground[ground.len() / 2];
+    // On an embankment up to `STOP_FILL` high, in a cutting up to `STOP_CUT` deep.
+    let fits = |h: f64| ground.iter().all(|g| h - g <= STOP_FILL && g - h <= STOP_CUT);
+    let (lo, hi) = (ground[0], ground[ground.len() - 1]);
+    let h = [line.round(), middle.round(), (hi - STOP_CUT).ceil(), (lo + STOP_FILL).floor()].into_iter().find(|&h| fits(h));
+    if h.is_none() && std::env::var("RAILGEN_DEBUG").is_ok() {
+        eprintln!("stop at {:.0} {:.0}: ground {:.0}..{:.0}, line {line:.0}", at.x, at.z, ground[0], ground[ground.len() - 1]);
+    }
+    h.map(|h| h as i32)
 }
 
-/// How far an overtaking or crossover station may lie above or below the ground.
-const STOP_EARTHWORKS: f64 = 12.0;
+/// How far an overtaking or crossover station may lie above the ground and below it.
+const STOP_FILL: f64 = 20.0;
+const STOP_CUT: f64 = 12.0;
 
 /// Where a line leaves a through station toward the far terminus.
 fn front_of(site: &Site) -> End {
