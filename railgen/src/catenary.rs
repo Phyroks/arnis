@@ -193,6 +193,8 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
         }
         // The masts of one wire, in order: a gap no mast could fill ends it.
         let mut run: Vec<(usize, V2)> = Vec::new();
+        // The track point of the last mast set.
+        let mut last_j = 0usize;
         let mut i: usize = 0;
         let mut count = 0u32;
         loop {
@@ -229,7 +231,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                             let reach = other.sub(here).len() - 0.5;
                             if shared.is_none() && !double && way.dot(toward) > 0.95 && reach <= REACH && reach >= MAST[1] - 0.5 {
                                 shared = Some((c, here));
-                                placed = Some((p, here, other, way));
+                                placed = Some((p, here, other, way, j));
                                 break 'find;
                             }
                             continue;
@@ -237,12 +239,12 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                         if taken.contains(&column) || taken.contains(&(block(cant.x), block(cant.z))) || !free(k, here, mast, out) {
                             continue;
                         }
-                        placed = Some((p, here, mast, toward));
+                        placed = Some((p, here, mast, toward, j));
                         break 'find;
                     }
                 }
             }
-            if let Some((p, here, mast, toward)) = placed {
+            if let Some((p, here, mast, toward, j)) = placed {
                 let rail = p[1].round() as i32;
                 // The cantilever block is the one next to the mast's, toward the track; on a shared mast the
                 // one over the other track's, the wire hanging lower to its own track's height.
@@ -291,10 +293,22 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                 }
                 count += 1;
                 // A wire only to a mast near enough: past a gap no mast could fill, it begins anew.
-                if run.last().is_some_and(|&(_, there)| there.sub(here).len() > SPAN_MAX) {
+                // Past a gap no mast could fill (tracks close beside between two turnouts), a wire may still run
+                // on where the track is straight enough for it to stay over the pantograph.
+                let gap = run.last().map(|&(_, there)| there.sub(here).len()).unwrap_or(0.0);
+                let straight = || {
+                    let (a, b) = (V2::new(pts[last_j][0], pts[last_j][2]), here);
+                    let chord = b.sub(a);
+                    let len = chord.len().max(1e-6);
+                    pts[last_j.min(j)..=last_j.max(j)]
+                        .iter()
+                        .all(|q| (V2::new(q[0], q[2]).sub(a).cross(chord) / len).abs() <= SAG)
+                };
+                if gap > SPAN_MAX && !(gap <= TURNOUT_SPAN && straight()) {
                     wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners, &mut feeders);
                 }
                 run.push((index, here));
+                last_j = j;
                 wire_at.push(here);
                 own[k].push(index);
             }
@@ -311,7 +325,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
 
 /// How far from a track's end the wire of a neighbouring track's cantilever may be taken, and
 /// longest a wire through a turnout may run with no mast between.
-const TURNOUT_REACH: f64 = 10.0;
+const TURNOUT_REACH: f64 = 18.0;
 const TURNOUT_SPAN: f64 = 48.0;
 
 /// The wires of tracks through turnouts and crossovers: between tracks close beside them they have
