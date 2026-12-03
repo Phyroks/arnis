@@ -63,6 +63,12 @@ struct Arm {
     second: Option<u8>,
     /// The mast's block, of Pantographs & Wires.
     mast: &'static str,
+    /// How far below the cantilever block the wire hangs: further for the upper of two on one mast.
+    depth: f64,
+    /// On a main line: a feeder wire runs over its mast's top.
+    main: bool,
+    /// The cantilever sits on another track's mast, above that one's.
+    shares: bool,
 }
 
 /// A contact wire from one arm to the next: arm, which of its arms, arm, which of its arms.
@@ -99,7 +105,16 @@ pub struct Catenary {
     arms: Vec<Arm>,
     spans: Vec<Span>,
     tensioners: Vec<Tensioner>,
+    /// Feeder wires from the top of one arm's mast to the next one's.
+    feeders: Vec<(usize, usize)>,
 }
+
+/// Masts of two tracks this near stand as one: the second track's cantilever on the first one's
+/// mast, above its cantilever, where it reaches; else the second mast keeps this far off.
+const MAST_SHARE: f64 = 2.5;
+/// Farthest a cantilever of the mod reaches from its mast to the wire, with the half block it
+/// counts more.
+const REACH: f64 = 6.5;
 
 /// The overhead line for every track of `net`, its masts clear of what `cols` says the works build.
 pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
@@ -166,6 +181,9 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
     let mut taken: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut spans = Vec::new();
     let mut tensioners = Vec::new();
+    let mut feeders = Vec::new();
+    // Every mast set: its middle, the way its arm points, its arm, and whether a second arm sits on it.
+    let mut masts: HashMap<(i32, i32), (V2, V2, usize, bool)> = HashMap::new();
     for (k, pts) in lines.iter().enumerate() {
         if pts.len() < 2 {
             continue;
@@ -180,6 +198,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                 .chain((1..=SHIFT).flat_map(|d| [i.checked_sub(d), Some(i + d)]).flatten())
                 .filter(|&j| j < pts.len());
             let mut placed = None;
+            let mut shared: Option<((i32, i32), V2)> = None;
             'find: for j in tries {
                 let p = pts[j];
                 let here = V2::new(p[0], p[2]);
@@ -197,6 +216,21 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                         if close && !matches!(col(mast), Some(Col::Parapet | Col::TrussPost | Col::Walkway)) {
                             continue;
                         }
+                        // Another track's mast near: share it where its arm points the same way and a second
+                        // cantilever on it reaches this track; else keep off.
+                        let near = (-3..=3)
+                            .flat_map(|dx| (-3..=3).map(move |dz| (column.0 + dx, column.1 + dz)))
+                            .filter_map(|c| masts.get(&c).map(|m| (c, *m)))
+                            .find(|(_, (other, _, _, _))| other.sub(mast).len() < MAST_SHARE);
+                        if let Some((c, (other, way, _, double))) = near {
+                            let reach = other.sub(here).len() - 0.5;
+                            if shared.is_none() && !double && way.dot(toward) > 0.95 && reach <= REACH && reach >= MAST[1] - 0.5 {
+                                shared = Some((c, here));
+                                placed = Some((p, here, other, way));
+                                break 'find;
+                            }
+                            continue;
+                        }
                         if taken.contains(&column) || taken.contains(&(block(cant.x), block(cant.z))) || !free(k, here, mast, out) {
                             continue;
                         }
@@ -207,9 +241,17 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
             }
             if let Some((p, here, mast, toward)) = placed {
                 let rail = p[1].round() as i32;
-                // The cantilever block is the one next to the mast's, toward the track.
+                // The cantilever block is the one next to the mast's, toward the track; on a shared mast the
+                // one over the other track's, the wire hanging lower to its own track's height.
                 let cant = mast.add(toward);
-                let pos = [block(cant.x), rail + ARM_HEIGHT, block(cant.z)];
+                let (pos, depth) = match shared {
+                    Some((c, _)) => {
+                        let under = arms[masts[&c].2].pos;
+                        let y = under[1] + 1;
+                        ([under[0], y, under[2]], WIRE_BELOW + f64::from(y - (rail + ARM_HEIGHT)))
+                    }
+                    None => ([block(cant.x), rail + ARM_HEIGHT, block(cant.z)], WIRE_BELOW),
+                };
                 taken.insert((block(mast.x), block(mast.z)));
                 taken.insert((pos[0], pos[2]));
                 // Minecraft's yaw: south 0°, west 90°, north 180°, east 270°.
@@ -221,12 +263,31 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                     && !net.tracks[k].tags.iter().any(|(key, _)| *key == "service");
                 let structure = matches!(col(mast), Some(Col::Parapet | Col::TrussPost | Col::Deck));
                 let material = if main || structure { STEEL_MAST } else { CONCRETE_MAST };
-                arms.push(Arm { pos, yaw16, width, stagger: if count % 2 == 0 { 1 } else { 2 }, second: None, mast: material });
+                let shares = shared.is_some();
+                arms.push(Arm {
+                    pos,
+                    yaw16,
+                    width,
+                    stagger: if count % 2 == 0 { 1 } else { 2 },
+                    second: None,
+                    mast: material,
+                    depth,
+                    main: main && !shares,
+                    shares,
+                });
                 let index = arms.len() - 1;
+                match shared {
+                    Some((c, _)) => {
+                        masts.get_mut(&c).expect("a shared mast is known").3 = true;
+                    }
+                    None => {
+                        masts.insert((block(mast.x), block(mast.z)), (mast, toward, index, false));
+                    }
+                }
                 count += 1;
                 // A wire only to a mast near enough: past a gap no mast could fill, it begins anew.
                 if run.last().is_some_and(|&(_, there)| there.sub(here).len() > SPAN_MAX) {
-                    wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners);
+                    wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners, &mut feeders);
                 }
                 run.push((index, here));
             }
@@ -235,16 +296,23 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
             }
             i = next(pts, i);
         }
-        wire(&run, &mut arms, &mut spans, &mut tensioners);
+        wire(&run, &mut arms, &mut spans, &mut tensioners, &mut feeders);
     }
-    Catenary { arms, spans, tensioners }
+    Catenary { arms, spans, tensioners, feeders }
 }
 
 /// The wires along one row of masts: a section every `SECTION` blocks, two sections overlapping
 /// over the two spans between masts `k` and `k + 1`, which carry an arm for each. The ending
 /// wire goes on to a tensioning device on mast `k + 2`, the beginning one comes from one on mast
 /// `k - 1`.
-fn wire(run: &[(usize, V2)], arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &mut Vec<Tensioner>) {
+fn wire(run: &[(usize, V2)], arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &mut Vec<Tensioner>, feeders: &mut Vec<(usize, usize)>) {
+    // A feeder wire over the masts of a main line, from each to the next of its own.
+    for w in run.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        if arms[a].main && arms[b].main {
+            feeders.push((a, b));
+        }
+    }
     let span = |a: usize, b: usize| Span { a: run[a].0, ia: 0, b: run[b].0, ib: 0 };
     let toward = |from: usize, to: usize| {
         let v = run[to].1.sub(run[from].1);
@@ -267,8 +335,13 @@ fn wire(run: &[(usize, V2)], arms: &mut [Arm], spans: &mut Vec<Span>, tensioners
             let arm = &mut arms[run[m].0];
             arm.second = Some(if arm.stagger == 1 { 2 } else { 1 });
         }
-        arms[run[m0].0].mast = ANCHOR_MAST;
-        arms[run[m3].0].mast = ANCHOR_MAST;
+        // Where the mast is shared, the other track's cantilever decides it.
+        if !arms[run[m0].0].shares {
+            arms[run[m0].0].mast = ANCHOR_MAST;
+        }
+        if !arms[run[m3].0].shares {
+            arms[run[m3].0].mast = ANCHOR_MAST;
+        }
         // The ending wire on the first arms, on to a device on the mast after the overlap.
         spans.push(span(m0, m1));
         spans.push(span(m1, m2));
@@ -360,11 +433,12 @@ impl Catenary {
             .iter()
             .map(|a| {
                 let staggers: Vec<u8> = std::iter::once(a.stagger).chain(a.second).collect();
-                json!([a.pos[0], a.pos[1], a.pos[2], a.yaw16, (a.width * 100.0).round() / 100.0, WIRE_BELOW, staggers, a.mast])
+                json!([a.pos[0], a.pos[1], a.pos[2], a.yaw16, (a.width * 100.0).round() / 100.0, a.depth, staggers, a.mast])
             })
             .collect();
         let spans: Vec<_> = self.spans.iter().map(|s| json!([s.a, s.b, s.ia, s.ib])).collect();
         let tensioners: Vec<_> = self.tensioners.iter().map(|t| json!([t.mast, t.toward, t.arm, t.index])).collect();
+        let feeders: Vec<_> = self.feeders.iter().map(|&(a, b)| json!([a, b])).collect();
         let root = json!({
             "format": "cor-rail-catenary",
             "version": 2,
@@ -377,6 +451,8 @@ impl Catenary {
             // Each device: on the mast of arm, toward a facing in sixteenths of a turn, and the arm
             // and which of its arms whose wire it holds.
             "tensioners": tensioners,
+            // Each feeder wire: from the top of the mast of arm, to that of arm.
+            "feeders": feeders,
         });
         let file = std::io::BufWriter::new(std::fs::File::create(dir.join(FILE_NAME))?);
         serde_json::to_writer(file, &root).map_err(std::io::Error::other)
