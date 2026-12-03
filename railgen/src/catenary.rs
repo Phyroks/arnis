@@ -184,6 +184,9 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
     let mut feeders = Vec::new();
     // Every mast set: its middle, the way its arm points, its arm, and whether a second arm sits on it.
     let mut masts: HashMap<(i32, i32), (V2, V2, usize, bool)> = HashMap::new();
+    // Where each arm's wire runs over its track, and each track's arms in order.
+    let mut wire_at: Vec<V2> = Vec::new();
+    let mut own: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
     for (k, pts) in lines.iter().enumerate() {
         if pts.len() < 2 {
             continue;
@@ -261,6 +264,8 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                 let width = (mast.sub(here).len() - 0.5).clamp(1.5, 6.5);
                 let main = net.tracks[k].tags.iter().any(|(key, v)| *key == "usage" && v == "main")
                     && !net.tracks[k].tags.iter().any(|(key, _)| *key == "service");
+                // The feeder runs on through the stations, over the masts of their platform tracks.
+                let fed = main || net.tracks[k].tags.iter().any(|(key, v)| *key == "service" && v == "siding");
                 let structure = matches!(col(mast), Some(Col::Parapet | Col::TrussPost | Col::Deck));
                 let material = if main || structure { STEEL_MAST } else { CONCRETE_MAST };
                 let shares = shared.is_some();
@@ -272,7 +277,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                     second: None,
                     mast: material,
                     depth,
-                    main: main && !shares,
+                    main: fed && !shares,
                     shares,
                 });
                 let index = arms.len() - 1;
@@ -290,6 +295,8 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                     wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners, &mut feeders);
                 }
                 run.push((index, here));
+                wire_at.push(here);
+                own[k].push(index);
             }
             if i == pts.len() - 1 {
                 break;
@@ -298,7 +305,70 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
         }
         wire(&run, &mut arms, &mut spans, &mut tensioners, &mut feeders);
     }
+    turnouts(&lines, &own, &wire_at, &mut spans);
     Catenary { arms, spans, tensioners, feeders }
+}
+
+/// How far from a track's end the wire of a neighbouring track's cantilever may be taken, and
+/// longest a wire through a turnout may run with no mast between.
+const TURNOUT_REACH: f64 = 10.0;
+const TURNOUT_SPAN: f64 = 48.0;
+
+/// The wires of tracks through turnouts and crossovers: between tracks close beside them they have
+/// no room for masts of their own at an end, or none at all. Their wire comes from the cantilever
+/// of the track they branch off, nearest the turnout, as in life, and runs on to their own first
+/// mast, or straight to the cantilever at their other end where the track is straight enough.
+fn turnouts(lines: &[Vec<[f64; 3]>], own: &[Vec<usize>], wire_at: &[V2], spans: &mut Vec<Span>) {
+    let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (a, p) in wire_at.iter().enumerate() {
+        cells.entry(((p.x / 16.0).floor() as i32, (p.z / 16.0).floor() as i32)).or_default().push(a);
+    }
+    let nearest = |p: V2, mine: &[usize]| {
+        let (cx, cz) = ((p.x / 16.0).floor() as i32, (p.z / 16.0).floor() as i32);
+        (cx - 1..=cx + 1)
+            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .filter_map(|c| cells.get(&c))
+            .flatten()
+            .filter(|a| !mine.contains(a))
+            .map(|&a| (wire_at[a].sub(p).len(), a))
+            .filter(|&(d, _)| d <= TURNOUT_REACH)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, a)| a)
+    };
+    let span = |a: usize, b: usize| Span { a, ia: 0, b, ib: 0 };
+    for (k, pts) in lines.iter().enumerate() {
+        if pts.len() < 2 {
+            continue;
+        }
+        let flat = |q: &[f64; 3]| V2::new(q[0], q[2]);
+        let (start, end) = (flat(&pts[0]), flat(pts.last().unwrap()));
+        let mine = &own[k];
+        match (mine.first(), mine.last()) {
+            (Some(&first), Some(&last)) => {
+                if wire_at[first].sub(start).len() > 4.0 {
+                    if let Some(a) = nearest(start, mine).filter(|&a| wire_at[a].sub(wire_at[first]).len() <= SPAN_MAX) {
+                        spans.push(span(a, first));
+                    }
+                }
+                if wire_at[last].sub(end).len() > 4.0 {
+                    if let Some(b) = nearest(end, mine).filter(|&b| wire_at[b].sub(wire_at[last]).len() <= SPAN_MAX) {
+                        spans.push(span(last, b));
+                    }
+                }
+            }
+            _ => {
+                let (Some(a), Some(b)) = (nearest(start, mine), nearest(end, mine)) else { continue };
+                let (pa, pb) = (wire_at[a], wire_at[b]);
+                let chord = pb.sub(pa);
+                let len = chord.len();
+                // Straight enough: the wire between stays over the pantograph all along.
+                let off = pts.iter().map(|q| (flat(q).sub(pa).cross(chord) / len.max(1e-6)).abs()).fold(0.0, f64::max);
+                if a != b && len <= TURNOUT_SPAN && off <= SAG * 2.0 {
+                    spans.push(span(a, b));
+                }
+            }
+        }
+    }
 }
 
 /// The wires along one row of masts: a section every `SECTION` blocks, two sections overlapping
