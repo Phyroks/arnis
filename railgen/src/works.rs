@@ -25,6 +25,14 @@ const FILL_SLOPE: f64 = 2.0;
 const FILL_SLOPE_MIN: f64 = 1.2;
 /// The same for the sides of a cutting.
 const CUT_SLOPE: (f64, f64) = (0.8, 1.4);
+/// How far beside the bed the earthworks reach for each block the line lies above or below the
+/// ground, and at most.
+const REACH_PER_DEPTH: f64 = 3.0;
+const REACH_MAX: f64 = 72.0;
+/// How many points into a tunnel the hill over it is graded back from the portal, and how much
+/// further out to the sides that slope reaches for each point nearer the mouth.
+const PORTAL_GRADE: usize = 24;
+const PORTAL_SPREAD: f64 = 1.5;
 /// Over how many blocks a slope changes its steepness.
 const SLOPE_GRAIN: f64 = 14.0;
 /// Deepest a fill reaches for ground; under that it is no embankment.
@@ -433,14 +441,23 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
     }
     // How far out the earthworks of each point reach: as far as its slopes run.
     let depth: Vec<f64> = (0..n).map(|i| (prof.y[i] - prof.ground[i]).abs()).collect();
+    // Points into a tunnel from its nearer mouth.
+    let to_mouth = |i: usize| {
+        let (first, last, _) = runs[run_of[i]];
+        (i - first).min(last - i)
+    };
     let reach: Vec<f64> = (0..n)
         .map(|i| match prof.kind[i] {
             Kind::Open => {
                 let near = depth[i.saturating_sub(8)..(i + 9).min(n)].iter().fold(0.0, |a: f64, &b| a.max(b));
-                bed + 4.0 + FILL_SLOPE * near
+                // The depth is the survey's at the line's middle: on a hillside the ground beside it lies higher, and a
+                // slope that stopped short would end in a cliff with its edge in steps like a row of pillars. Further
+                // out costs nothing where the slope has met the ground: a cut over it or a fill under it does nothing.
+                (bed + 6.0 + REACH_PER_DEPTH * near).min(REACH_MAX)
             }
             Kind::Bridge => bed,
-            Kind::Tunnel => bed + 3.0,
+            // Near a portal the hill over the tunnel is graded back, as far out as its slope runs.
+            Kind::Tunnel => bed + 3.0 + PORTAL_GRADE.saturating_sub(to_mouth(i)) as f64 * PORTAL_SPREAD,
         })
         .collect();
 
@@ -560,6 +577,14 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 } else if mouth && off <= bed + 2.0 {
                     w.set(x, z, rail - 1, rail + side, shell);
                     w.mark(x, z, Col::Wall);
+                }
+                // The hill over the first blocks of a tunnel graded back from the portal: a slope rising from over
+                // the vault, and to the sides, instead of a cliff above the mouth with its edge in steps.
+                let into = to_mouth(i);
+                if into < PORTAL_GRADE {
+                    let crown = rail + vault(0.0, bed) + 3;
+                    let aside = ((off - bed - 1.0).max(0.0) / CUT_SLOPE.1).floor() as i32;
+                    w.cut(x, z, crown + into as i32 + aside, Some(NATURAL));
                 }
             }
         }
