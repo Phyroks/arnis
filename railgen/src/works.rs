@@ -461,6 +461,29 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             v += 0.5;
         }
     }
+    // Across a curve's outside, or a slanted line, the cross-sections of neighbouring points fan
+    // apart: a column between two of them belongs to none. Left out it would stay a hole in an
+    // embankment or a pillar in a cutting; it goes with its nearest neighbour.
+    for _ in 0..3 {
+        let mut gaps: Vec<((i32, i32), (f64, usize))> = Vec::new();
+        for &(x, z) in columns.keys() {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let c = (x + dx, z + dz);
+                if columns.contains_key(&c) {
+                    continue;
+                }
+                let at = |ox: i32, oz: i32| columns.get(&(c.0 + ox, c.1 + oz)).copied();
+                let pairs = [(at(1, 0), at(-1, 0)), (at(0, 1), at(0, -1)), (at(1, 1), at(-1, -1)), (at(1, -1), at(-1, 1))];
+                if let Some((a, b)) = pairs.into_iter().find_map(|(a, b)| a.zip(b)) {
+                    gaps.push((c, if a.0 <= b.0 { a } else { b }));
+                }
+            }
+        }
+        if gaps.is_empty() {
+            break;
+        }
+        columns.extend(gaps);
+    }
     let mut sorted: Vec<((i32, i32), (f64, usize))> = columns.into_iter().collect();
     sorted.sort_by_key(|&(c, _)| c);
 
