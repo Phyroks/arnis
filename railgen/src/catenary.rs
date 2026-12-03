@@ -9,6 +9,7 @@
 
 use crate::geom::{block, V2};
 use crate::net::Net;
+use crate::works::Col;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,15 +25,27 @@ const SPAN_MIN: f64 = 8.0;
 /// How far the straight wire may leave the track's middle between two masts in a curve: the
 /// pantograph reaches 1.25 blocks to either side.
 const SAG: f64 = 0.6;
-/// The mast's middle from the track's middle: clear of a train three blocks wide by a block.
-const MAST: f64 = 2.7;
+/// The mast's middle from the track's middle, best first: two free blocks beside a train three
+/// blocks wide, else one.
+const MAST: [f64; 2] = [4.0, 3.5];
+/// Closer where the mast takes the place of a bridge's parapet or truss post, or stands on a
+/// tunnel's walkway: those stand there anyway.
+const MAST_ON_STRUCTURE: [f64; 2] = [2.8, 2.7];
 /// The cantilever block over the rail, and the contact wire below it.
 const ARM_HEIGHT: i32 = 6;
 const WIRE_BELOW: f64 = 0.6;
-/// Least distance of a mast from any other track's middle.
-const CLEAR: f64 = 2.6;
-/// Least distance of a mast from a signal's mast or a board's post: two blocks.
-const SIGNAL_CLEAR: f64 = 2.0;
+/// Least distance of a mast from any other track's middle: a free block beside its trains.
+const CLEAR: f64 = 3.5;
+/// Least distance of a mast from a signal's mast or a board's post, and of the arm over the track
+/// from one: the arm must not cross a signal's head.
+const SIGNAL_CLEAR: f64 = 2.5;
+const ARM_SIGNAL_CLEAR: f64 = 1.5;
+/// How many blocks a mast may move along the track from where its span would put it, to find a
+/// free place (a bridge's truss posts stand eight apart).
+const SHIFT: usize = 4;
+/// Longest wire between two masts that had to move: longer, the wire ends at the one and begins
+/// again at the other.
+const SPAN_MAX: f64 = SPAN + 4.0;
 /// How far right of its track a signal or board stands, as Create Managed Railways sets it.
 const SIGNAL_OUT: f64 = 3.0;
 
@@ -45,15 +58,51 @@ struct Arm {
     width: f64,
     /// 0 middle, 1 the wire pulled toward the mast, 2 pushed away.
     stagger: u8,
+    /// The zigzag of a second arm beside the first, where two wires overlap at the end of a
+    /// tension section.
+    second: Option<u8>,
+    /// The mast's block, of Pantographs & Wires.
+    mast: &'static str,
 }
+
+/// A contact wire from one arm to the next: arm, which of its arms, arm, which of its arms.
+#[derive(Clone, Copy)]
+struct Span {
+    a: usize,
+    ia: u8,
+    b: usize,
+    ib: u8,
+}
+
+/// A tensioning device hanging on an arm's mast, toward a way in sixteenths of a turn (a facing),
+/// and the arm and which of its arms whose wire ends in it.
+struct Tensioner {
+    mast: usize,
+    toward: u32,
+    arm: usize,
+    index: u8,
+}
+
+/// Length of a tension section: about 1.5 km in life, at a quarter scale. At its end the wires of
+/// two sections run side by side over two spans, each ending in a tensioning device.
+const SECTION: f64 = 375.0;
+
+/// Masts of steel H-beams on the main lines and on bridges, of concrete on branch lines and in
+/// the yards, as the Bundesbahn built them.
+const STEEL_MAST: &str = "h_beam_mast_galvanized";
+const CONCRETE_MAST: &str = "concrete_post";
+/// The masts that hold a tensioning device, a wire's end anchored on them: of lattice, the only
+/// mast both a cantilever and a device fit on.
+const ANCHOR_MAST: &str = "lattice_mast_galvanized";
 
 pub struct Catenary {
     arms: Vec<Arm>,
-    spans: Vec<(usize, usize)>,
+    spans: Vec<Span>,
+    tensioners: Vec<Tensioner>,
 }
 
-/// The overhead line for every track of `net`.
-pub fn plan(net: &Net) -> Catenary {
+/// The overhead line for every track of `net`, its masts clear of what `cols` says the works build.
+pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
     // Every track as points a block apart, to keep masts clear of the others.
     let lines: Vec<Vec<[f64; 3]>> = net.tracks.iter().map(|t| densify(&t.pts)).collect();
     let mut near: HashMap<(i32, i32), Vec<(usize, V2)>> = HashMap::new();
@@ -84,67 +133,160 @@ pub fn plan(net: &Net) -> Catenary {
             signals.push(here.add(ahead.right().scale(side * SIGNAL_OUT)));
         }
     }
-    let free = |own: usize, p: V2| {
-        let (cx, cz) = ((p.x / 8.0).floor() as i32, (p.z / 8.0).floor() as i32);
+    let col = |p: V2| cols.get(&(block(p.x), block(p.z))).copied();
+    // A column the works leave alone beside a bridge is air: nothing to stand on.
+    let beside_bridge = |p: V2| {
+        let (x, z) = (block(p.x), block(p.z));
+        (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (x + dx, z + dz))).any(|c| {
+            matches!(cols.get(&c), Some(Col::Deck | Col::Parapet | Col::TrussPost))
+        })
+    };
+    // Whether a mast may stand at `mast`, `out` from the middle of track `own` at `here`.
+    let free = |own: usize, here: V2, mast: V2, out: f64| {
+        let ground = match col(mast) {
+            Some(Col::Wall) => false,
+            Some(Col::Parapet | Col::TrussPost | Col::Walkway) => true,
+            Some(Col::Deck | Col::Platform) => out >= MAST[1],
+            None => out >= MAST[1] && !beside_bridge(mast),
+        };
+        let (cx, cz) = ((mast.x / 8.0).floor() as i32, (mast.z / 8.0).floor() as i32);
         let tracks_clear = (cx - 1..=cx + 1)
             .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
             .filter_map(|c| near.get(&c))
             .flatten()
-            .all(|(k, q)| *k == own || q.sub(p).len() >= CLEAR);
-        tracks_clear && signals.iter().all(|s| s.sub(p).len() >= SIGNAL_CLEAR)
+            .all(|(k, q)| *k == own || q.sub(mast).len() >= CLEAR);
+        // Clear of signals, and the arm from the mast over the track clear of their heads.
+        let signals_clear = signals
+            .iter()
+            .all(|s| s.sub(mast).len() >= SIGNAL_CLEAR && segment_distance(*s, mast, here) >= ARM_SIGNAL_CLEAR);
+        ground && tracks_clear && signals_clear
     };
 
     let mut arms: Vec<Arm> = Vec::new();
-    let mut at: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut taken: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut spans = Vec::new();
+    let mut tensioners = Vec::new();
     for (k, pts) in lines.iter().enumerate() {
         if pts.len() < 2 {
             continue;
         }
-        let mut last: Option<usize> = None;
-        let mut i = 0;
+        // The masts of one wire, in order: a gap no mast could fill ends it.
+        let mut run: Vec<(usize, V2)> = Vec::new();
+        let mut i: usize = 0;
         let mut count = 0u32;
         loop {
-            let p = pts[i];
-            let here = V2::new(p[0], p[2]);
-            let ahead = V2::new(pts[(i + 1).min(pts.len() - 1)][0], pts[(i + 1).min(pts.len() - 1)][2])
-                .sub(V2::new(pts[i.saturating_sub(1)][0], pts[i.saturating_sub(1)][2]))
-                .norm();
-            // Right of the way the track is drawn, else left; none where neither is clear.
-            let placed = [1.0, -1.0].into_iter().find_map(|side| {
-                let mast = here.add(ahead.right().scale(side * MAST));
-                free(k, mast).then_some((side, mast))
-            });
-            if let Some((side, mast)) = placed {
-                let toward = ahead.right().scale(-side);
+            // Where the span puts the mast, else a few blocks before or after it.
+            let tries = std::iter::once(i)
+                .chain((1..=SHIFT).flat_map(|d| [i.checked_sub(d), Some(i + d)]).flatten())
+                .filter(|&j| j < pts.len());
+            let mut placed = None;
+            'find: for j in tries {
+                let p = pts[j];
+                let here = V2::new(p[0], p[2]);
+                let ahead = V2::new(pts[(j + 1).min(pts.len() - 1)][0], pts[(j + 1).min(pts.len() - 1)][2])
+                    .sub(V2::new(pts[j.saturating_sub(1)][0], pts[j.saturating_sub(1)][2]))
+                    .norm();
+                // Right of the way the track is drawn, else left.
+                for out in MAST.into_iter().chain(MAST_ON_STRUCTURE) {
+                    for side in [1.0, -1.0] {
+                        let mast = here.add(ahead.right().scale(side * out));
+                        let toward = ahead.right().scale(-side);
+                        let cant = mast.add(toward);
+                        let column = (block(mast.x), block(mast.z));
+                        let close = out < MAST[1];
+                        if close && !matches!(col(mast), Some(Col::Parapet | Col::TrussPost | Col::Walkway)) {
+                            continue;
+                        }
+                        if taken.contains(&column) || taken.contains(&(block(cant.x), block(cant.z))) || !free(k, here, mast, out) {
+                            continue;
+                        }
+                        placed = Some((p, here, mast, toward));
+                        break 'find;
+                    }
+                }
+            }
+            if let Some((p, here, mast, toward)) = placed {
                 let rail = p[1].round() as i32;
                 // The cantilever block is the one next to the mast's, toward the track.
                 let cant = mast.add(toward);
                 let pos = [block(cant.x), rail + ARM_HEIGHT, block(cant.z)];
-                let index = *at.entry(pos).or_insert_with(|| {
-                    // Minecraft's yaw: south 0°, west 90°, north 180°, east 270°.
-                    let yaw = (-toward.x).atan2(toward.z);
-                    let yaw16 = (yaw.to_degrees().rem_euclid(360.0) / 22.5).round() as u32 % 16;
-                    // From the mast's middle to the wire, the mod counts half a block more.
-                    let width = (mast.sub(here).len() - 0.5).clamp(1.5, 6.5);
-                    arms.push(Arm { pos, yaw16, width, stagger: if count % 2 == 0 { 1 } else { 2 } });
-                    arms.len() - 1
-                });
+                taken.insert((block(mast.x), block(mast.z)));
+                taken.insert((pos[0], pos[2]));
+                // Minecraft's yaw: south 0°, west 90°, north 180°, east 270°.
+                let yaw = (-toward.x).atan2(toward.z);
+                let yaw16 = (yaw.to_degrees().rem_euclid(360.0) / 22.5).round() as u32 % 16;
+                // From the mast's middle to the wire, the mod counts half a block more.
+                let width = (mast.sub(here).len() - 0.5).clamp(1.5, 6.5);
+                let main = net.tracks[k].tags.iter().any(|(key, v)| *key == "usage" && v == "main")
+                    && !net.tracks[k].tags.iter().any(|(key, _)| *key == "service");
+                let structure = matches!(col(mast), Some(Col::Parapet | Col::TrussPost | Col::Deck));
+                let material = if main || structure { STEEL_MAST } else { CONCRETE_MAST };
+                arms.push(Arm { pos, yaw16, width, stagger: if count % 2 == 0 { 1 } else { 2 }, second: None, mast: material });
+                let index = arms.len() - 1;
                 count += 1;
-                if let Some(prev) = last {
-                    if prev != index {
-                        spans.push((prev, index));
-                    }
+                // A wire only to a mast near enough: past a gap no mast could fill, it begins anew.
+                if run.last().is_some_and(|&(_, there)| there.sub(here).len() > SPAN_MAX) {
+                    wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners);
                 }
-                last = Some(index);
+                run.push((index, here));
             }
             if i == pts.len() - 1 {
                 break;
             }
             i = next(pts, i);
         }
+        wire(&run, &mut arms, &mut spans, &mut tensioners);
     }
-    Catenary { arms, spans }
+    Catenary { arms, spans, tensioners }
+}
+
+/// The wires along one row of masts: a section every `SECTION` blocks, two sections overlapping
+/// over the two spans between masts `k` and `k + 1`, which carry an arm for each. The ending
+/// wire goes on to a tensioning device on mast `k + 2`, the beginning one comes from one on mast
+/// `k - 1`.
+fn wire(run: &[(usize, V2)], arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &mut Vec<Tensioner>) {
+    let span = |a: usize, b: usize| Span { a: run[a].0, ia: 0, b: run[b].0, ib: 0 };
+    let toward = |from: usize, to: usize| {
+        let v = run[to].1.sub(run[from].1);
+        // A facing: the device hangs on the mast's side toward the other mast.
+        let yaw = (-v.x).atan2(v.z).to_degrees().rem_euclid(360.0);
+        ((yaw / 90.0).round() as u32 % 4) * 4
+    };
+    let mut walked = 0.0;
+    let mut k = 1;
+    while k < run.len() {
+        walked += run[k].1.sub(run[k - 1].1).len();
+        // An overlap needs a mast before it and one after it.
+        if walked < SECTION || k + 2 >= run.len() {
+            spans.push(span(k - 1, k));
+            k += 1;
+            continue;
+        }
+        let (m0, m1, m2, m3) = (k - 1, k, k + 1, k + 2);
+        for m in [m1, m2] {
+            let arm = &mut arms[run[m].0];
+            arm.second = Some(if arm.stagger == 1 { 2 } else { 1 });
+        }
+        arms[run[m0].0].mast = ANCHOR_MAST;
+        arms[run[m3].0].mast = ANCHOR_MAST;
+        // The ending wire on the first arms, on to a device on the mast after the overlap.
+        spans.push(span(m0, m1));
+        spans.push(span(m1, m2));
+        tensioners.push(Tensioner { mast: run[m3].0, toward: toward(m3, m2), arm: run[m2].0, index: 0 });
+        // The beginning wire from a device on the mast before it, on the second arms.
+        tensioners.push(Tensioner { mast: run[m0].0, toward: toward(m0, m1), arm: run[m1].0, index: 1 });
+        spans.push(Span { a: run[m1].0, ia: 1, b: run[m2].0, ib: 1 });
+        spans.push(Span { a: run[m2].0, ia: 1, b: run[m3].0, ib: 0 });
+        walked = 0.0;
+        k = m3 + 1;
+    }
+}
+
+/// Distance of `p` from the segment `a`–`b`.
+fn segment_distance(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a);
+    let t = if d.dot(d) < 1e-9 { 0.0 } else { (p.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0) };
+    a.add(d.scale(t)).sub(p).len()
 }
 
 /// The next mast's point after `i`: as far as the wire, straight between the two, stays within
@@ -208,20 +350,33 @@ impl Catenary {
         self.arms.len()
     }
 
+    pub fn tensioners(&self) -> usize {
+        self.tensioners.len()
+    }
+
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         let arms: Vec<_> = self
             .arms
             .iter()
-            .map(|a| json!([a.pos[0], a.pos[1], a.pos[2], a.yaw16, (a.width * 100.0).round() / 100.0, WIRE_BELOW, a.stagger]))
+            .map(|a| {
+                let staggers: Vec<u8> = std::iter::once(a.stagger).chain(a.second).collect();
+                json!([a.pos[0], a.pos[1], a.pos[2], a.yaw16, (a.width * 100.0).round() / 100.0, WIRE_BELOW, staggers, a.mast])
+            })
             .collect();
-        let spans: Vec<_> = self.spans.iter().map(|&(a, b)| json!([a, b])).collect();
+        let spans: Vec<_> = self.spans.iter().map(|s| json!([s.a, s.b, s.ia, s.ib])).collect();
+        let tensioners: Vec<_> = self.tensioners.iter().map(|t| json!([t.mast, t.toward, t.arm, t.index])).collect();
         let root = json!({
             "format": "cor-rail-catenary",
-            "version": 1,
+            "version": 2,
             // Each arm: cantilever x, y, z; yaw in sixteenths of a turn from south; width from the
-            // mast to the wire; the wire's depth below the arm; 0 middle, 1 in, 2 out.
+            // mast to the wire; the wire's depth below the arm; the zigzag of each of its arms (0
+            // middle, 1 in, 2 out); the mast's block.
             "arms": arms,
+            // Each span: from arm, to arm, which arm of the first, which of the second.
             "spans": spans,
+            // Each device: on the mast of arm, toward a facing in sixteenths of a turn, and the arm
+            // and which of its arms whose wire it holds.
+            "tensioners": tensioners,
         });
         let file = std::io::BufWriter::new(std::fs::File::create(dir.join(FILE_NAME))?);
         serde_json::to_writer(file, &root).map_err(std::io::Error::other)
@@ -237,15 +392,16 @@ mod tests {
         let mut net = Net::default();
         let (a, b) = (net.id(), net.id());
         net.track(vec![], vec![[0.5, 64.0, 0.5], [200.5, 64.0, 0.5]], a, b);
-        let c = plan(&net);
+        let c = plan(&net, &HashMap::new());
         // At most a span apart, the last mast at the track's end.
         let xs: Vec<i32> = c.arms.iter().map(|a| a.pos[0]).collect();
         assert!(xs.windows(2).all(|w| w[1] - w[0] <= SPAN as i32), "{xs:?}");
         // At x 200.5, in the block a half up as all of railgen rounds it.
         assert_eq!(*xs.last().unwrap(), 201);
         assert_eq!(c.spans.len(), c.arms.len() - 1);
+        assert!(c.tensioners.is_empty(), "200 blocks are one section");
         // Along +x the right is +z: the masts there, the arms pointing back to the track (north).
-        assert!(c.arms.iter().all(|arm| arm.pos[2] == 2 && arm.yaw16 == 8), "{:?}", c.arms.iter().map(|a| (a.pos, a.yaw16)).collect::<Vec<_>>());
+        assert!(c.arms.iter().all(|arm| arm.pos[2] == 4 && arm.yaw16 == 8), "{:?}", c.arms.iter().map(|a| (a.pos, a.yaw16)).collect::<Vec<_>>());
         assert!(c.arms.windows(2).all(|w| w[0].stagger != w[1].stagger), "the zigzag alternates");
     }
 
@@ -259,8 +415,26 @@ mod tests {
             [r * t.sin(), 64.0, r - r * t.cos()]
         });
         net.track(vec![], pts.collect(), a, b);
-        let c = plan(&net);
+        let c = plan(&net, &HashMap::new());
         let quarter = std::f64::consts::FRAC_PI_2 * r;
         assert!(c.arms.len() as f64 > quarter / SPAN + 2.0, "{} masts on {quarter:.0} blocks", c.arms.len());
+    }
+
+    #[test]
+    fn a_long_track_has_tension_sections_that_overlap() {
+        let mut net = Net::default();
+        let (a, b) = (net.id(), net.id());
+        net.track(vec![], vec![[0.5, 64.0, 0.5], [1000.5, 64.0, 0.5]], a, b);
+        let c = plan(&net, &HashMap::new());
+        // Two overlaps in 1000 blocks, each with two masts of two arms and two devices.
+        let doubled = c.arms.iter().filter(|a| a.second.is_some()).count();
+        assert_eq!(doubled, 4);
+        assert_eq!(c.tensioners.len(), 4);
+        // An overlap's three gaps carry four wires.
+        assert_eq!(c.spans.len(), c.arms.len() - 1 + 2);
+        // Along +x the devices hang toward the overlap: west (yaw 90°, 4) or east (270°, 12).
+        assert!(c.tensioners.iter().all(|t| t.toward == 4 || t.toward == 12));
+        // Each wire's second arm is used only where there is one.
+        assert!(c.spans.iter().all(|s| (s.ia == 0 || c.arms[s.a].second.is_some()) && (s.ib == 0 || c.arms[s.b].second.is_some())));
     }
 }

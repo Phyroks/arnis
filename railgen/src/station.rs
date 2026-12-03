@@ -7,7 +7,7 @@
 
 use crate::geom::{block, V2};
 use crate::net::{tags, Net, Role, Signal, System, Tags, TRACK_SPACING};
-use crate::works::Works;
+use crate::works::{Col, Works};
 
 /// Half the distance between the two line tracks.
 const HALF: f64 = TRACK_SPACING / 2.0;
@@ -114,8 +114,10 @@ impl Frame {
                     // Its top a block over the rail's, level with a carriage floor.
                     w.set(x, z, self.h, self.h, PLATFORM_BODY);
                     w.set(x, z, self.h + 1, self.h + 1, PLATFORM_TOP);
+                    w.mark(x, z, Col::Platform);
                     let lit = (pu.round() as i64).rem_euclid(16) == 8 && (pv.abs() - (HALF + OUTER) / 2.0).abs() < 0.1;
                     if lit {
+                        w.mark(x, z, Col::Wall);
                         w.set(x, z, self.h + 2, self.h + 4, LAMP_POST);
                         w.set(x, z, self.h + 5, self.h + 5, LAMP);
                     }

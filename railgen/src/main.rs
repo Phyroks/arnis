@@ -55,7 +55,8 @@ fn run() -> Result<(), String> {
     let dir = dir.ok_or(USAGE)?;
     if wires_only {
         let net = net::Net::load(&dir)?;
-        let wires = catenary::plan(&net);
+        // Without the works' plan: the masts know nothing of platforms and bridges.
+        let wires = catenary::plan(&net, &Default::default());
         wires.write(&dir).map_err(|e| format!("{}: {e}", catenary::FILE_NAME))?;
         println!("overhead line: {} masts for {} tracks, written to {}", wires.masts(), net.tracks.len(), dir.display());
         return Ok(());
@@ -74,9 +75,9 @@ fn run() -> Result<(), String> {
     let (net, works, summary) = plan::plan(&survey, &options)?;
     works.write(&dir).map_err(|e| format!("{}: {e}", works::FILE_NAME))?;
     net.write(&dir).map_err(|e| format!("{}: {e}", net::FILE_NAME))?;
-    let wires = catenary::plan(&net);
+    let wires = catenary::plan(&net, works.columns());
     wires.write(&dir).map_err(|e| format!("{}: {e}", catenary::FILE_NAME))?;
-    println!("overhead line: {} masts", wires.masts());
+    println!("overhead line: {} masts, {} tensioning devices", wires.masts(), wires.tensioners());
 
     println!("{} stations:", summary.stations.len());
     for (name, x, y, z) in &summary.stations {

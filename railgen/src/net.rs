@@ -242,22 +242,12 @@ impl Net {
                 ("railway:signal:speed_limit:speed", &speed.to_string()),
             ]));
         }
-        // Entry and exit signals can give a substitute signal: Zs 1, on Ks exits Zs 7, and Zs 8
-        // where the route leads onto the other track. The Zs 6 there shows that it does.
+        // No substitute signals (Zs 1, Zs 7, Zs 8): their boxes under the head only clutter the
+        // mast. A route onto the other track shows its Zs 6.
         let function = match signal.role {
             Role::Main(f) | Role::Combined(f) => f,
             _ => "",
         };
-        if function == "entry" || function == "exit" {
-            let replacement = if signal.wrong_road && ks {
-                "DE-ESO:zs8"
-            } else if ks && function == "exit" {
-                "DE-ESO:zs7"
-            } else {
-                "DE-ESO:zs1"
-            };
-            t.push(("railway:signal:replacement", replacement.to_string()));
-        }
         if signal.wrong_road {
             t.push(("railway:signal:wrong_road", "DE-ESO:zs6".to_string()));
         }

@@ -186,6 +186,7 @@ impl Design {
     /// parapet, a truss, an arch. `part` is the block's place in its span, none on a pier.
     fn edge(self, w: &mut Works, x: i32, z: i32, rail: i32, part: Option<(usize, usize)>, ahead: V2) {
         let Some((s, len)) = part.filter(|_| matches!(self, Design::Truss | Design::Tied)) else {
+            w.mark(x, z, Col::Parapet);
             return w.set(x, z, rail, rail, self.parapet());
         };
         let from_end = s.min(len - 1 - s);
@@ -194,6 +195,8 @@ impl Design {
                 let (top, field, t) = (rail + PANEL as i32, from_end / PANEL, (from_end % PANEL) as i32);
                 w.set(x, z, rail - 1, rail - 1, STEEL);
                 w.set(x, z, top, top, STEEL);
+                // An overhead line mast may stand in place of a post, joined to the truss above.
+                w.mark(x, z, if t == 0 { Col::TrussPost } else { Col::Wall });
                 if t == 0 {
                     // Slender posts, and slender diagonals: a flight of steps each.
                     w.set(x, z, rail, top - 1, STEEL_POST);
@@ -214,6 +217,7 @@ impl Design {
                 }
             }
             _ => {
+                w.mark(x, z, Col::Wall);
                 w.set(x, z, rail, rail, RAILING);
                 let rise = (len as f64 / 5.0).clamp(6.0, 12.0);
                 let arch = |s: usize| {
@@ -267,14 +271,56 @@ enum Op {
     Set { x: i32, z: i32, y0: i32, y1: i32, block: usize },
 }
 
+/// What the works build in a column that an overhead line mast must know of, from the least to the
+/// most in its way.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Col {
+    /// A bridge's deck.
+    Deck,
+    /// A platform, of a carriage floor's height.
+    Platform,
+    /// The escape walkway along a tunnel's wall.
+    Walkway,
+    /// A bridge's parapet: a mast may take its place.
+    Parapet,
+    /// A post of a truss: a mast may take its place, joined to the truss above.
+    TrussPost,
+    /// The rest of a truss, a tunnel's wall, a noise barrier, a lamp post: no mast.
+    Wall,
+}
+
 #[derive(Default)]
 pub struct Works {
     palette: Vec<String>,
     index: HashMap<String, usize>,
     ops: Vec<Op>,
+    /// What each column holds, for the overhead line: the most in a mast's way.
+    cols: HashMap<(i32, i32), Col>,
+    /// The rooms of tunnels, cleared after everything else: a tunnel crossing another must not wall
+    /// up its room.
+    rooms: Vec<Op>,
 }
 
 impl Works {
+    /// Notes what a column holds, keeping the most in a mast's way.
+    pub fn mark(&mut self, x: i32, z: i32, col: Col) {
+        let entry = self.cols.entry((x, z)).or_insert(col);
+        *entry = (*entry).max(col);
+    }
+
+    /// What each column holds, for the overhead line.
+    pub fn columns(&self) -> &HashMap<(i32, i32), Col> {
+        &self.cols
+    }
+
+    /// Sets `y0..=y1` to `block` after all other works: a tunnel's room.
+    fn room(&mut self, x: i32, z: i32, y0: i32, y1: i32, block: &str) {
+        if y0 <= y1 {
+            let block = self.block(block);
+            self.rooms.push(Op::Set { x, z, y0, y1, block });
+        }
+    }
+
     fn block(&mut self, name: &str) -> usize {
         if name == NATURAL {
             return NATURAL_INDEX;
@@ -323,7 +369,7 @@ impl Works {
     }
 
     pub fn len(&self) -> usize {
-        self.ops.len()
+        self.ops.len() + self.rooms.len()
     }
 
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
@@ -332,7 +378,7 @@ impl Works {
         out.push_str(&serde_json::to_string(&self.palette).map_err(std::io::Error::other)?);
         out.push_str(",\"ops\":[");
         let index = |block: usize| if block == NATURAL_INDEX { -2 } else { block as i64 };
-        for (i, op) in self.ops.iter().enumerate() {
+        for (i, op) in self.ops.iter().chain(&self.rooms).enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -452,6 +498,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 let design = bridges[&first].design;
                 w.cut(x, z, rail, None);
                 w.set(x, z, rail - 1, rail - 1, DECK);
+                w.mark(x, z, Col::Deck);
                 match bridges[&first].parts[i - first] {
                     Some((s, len)) => design.span(w, x, z, rail, s, len),
                     // Under beams and trusses the piers are narrower than the deck.
@@ -471,21 +518,25 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 let side = vault(bed - 0.5, bed);
                 if off <= bed {
                     let room = vault(off, bed);
-                    w.set(x, z, rail - 2, rail - 2, STONE);
-                    w.set(x, z, rail - 1, rail - 1, GRAVEL);
-                    w.set(x, z, rail, rail + room - 1, AIR);
+                    w.set(x, z, rail + room, rail + room + ring, shell);
+                    // The room last of all, so another tunnel's wall crossing it does not close it.
+                    w.room(x, z, rail - 2, rail - 2, STONE);
+                    w.room(x, z, rail - 1, rail - 1, GRAVEL);
+                    w.room(x, z, rail, rail + room - 1, AIR);
                     if off > bed - 1.0 {
                         // The escape walkway beside the tracks, level with a carriage's step.
-                        w.set(x, z, rail, rail, WALKWAY);
+                        w.room(x, z, rail, rail, WALKWAY);
+                        w.mark(x, z, Col::Walkway);
                     }
-                    w.set(x, z, rail + room, rail + room + ring, shell);
                 } else if off <= bed + 1.0 {
                     w.set(x, z, rail - 1, rail + side + ring, shell);
+                    w.mark(x, z, Col::Wall);
                     if i % 12 == 0 && !mouth {
                         w.set(x, z, rail + 3, rail + 3, LIGHT);
                     }
                 } else if mouth && off <= bed + 2.0 {
                     w.set(x, z, rail - 1, rail + side, shell);
+                    w.mark(x, z, Col::Wall);
                 }
             }
         }
@@ -536,6 +587,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
         for side in [-barrier_off, barrier_off] {
             for (x, z, k) in beside(pts, &tan, from, i, side) {
                 let rail = rail_at(k);
+                w.mark(x, z, Col::Wall);
                 w.fill(x, z, rail, BARRIER_FOOT, BARRIER_FOOT, 8);
                 w.set(x, z, rail + 1, rail + BARRIER_HEIGHT, if k % BARRIER_BAY == 0 { BARRIER_POST } else { BARRIER_PANEL });
             }
