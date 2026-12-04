@@ -48,7 +48,12 @@ const HIGH_ARCH_HEIGHT: f64 = 20.0;
 /// Blocks of water from which a bridge is a row of trusses.
 const WIDE_WATER: usize = 120;
 /// Shortest bridge whose deck hangs from an arch, and the longest that crosses a dry valley so.
-const TIED: (usize, usize) = (28, 80);
+const TIED: (usize, usize) = (40, 80);
+/// How much wider an arch bridge's deck is to either side than the bed: its arches stand outside the masts.
+const TIED_OUT: f64 = 2.0;
+/// The walkway beside a line's bed, level with its ballast, before the shoulder falls away: signals and boards
+/// stand on it.
+const WALK: f64 = 1.0;
 /// Length and height of one field of a truss; trains pass under its top.
 const PANEL: usize = 8;
 /// How far inside the bed's edge parapets, trusses and arches stand, clear of the trains.
@@ -150,12 +155,13 @@ impl Design {
     fn of(len: usize, height: f64, wet: usize) -> Self {
         // Over water the deck hangs from arches, span after span; only the widest waters get trusses. A dry valley
         // of a fitting width is crossed that way as well, every other one.
+        // A high valley gets its viaduct of concrete, water in it or not.
         if wet >= WIDE_WATER {
             Design::Truss
-        } else if len >= TIED.0 && (wet > 0 || (len <= TIED.1 && height < HIGH_ARCH_HEIGHT && len % 2 == 0)) {
-            Design::Tied
         } else if height >= HIGH_ARCH_HEIGHT {
             Design::Concrete
+        } else if len >= TIED.0 && (wet > 0 || (len <= TIED.1 && len % 2 == 0)) {
+            Design::Tied
         } else if height >= ARCH_HEIGHT {
             Design::Stone
         } else {
@@ -172,6 +178,11 @@ impl Design {
             Design::Truss => 32,
             Design::Tied => 56,
         }
+    }
+
+    /// How far from the middle the deck reaches, for a bed `bed` wide.
+    fn width(self, bed: f64) -> f64 {
+        if self == Design::Tied { bed + TIED_OUT } else { bed }
     }
 
     fn masonry(self) -> &'static str {
@@ -558,7 +569,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 (bed + 6.0 + REACH_PER_DEPTH * near).min(REACH_MAX)
             }
             // A viaduct's cornice and the pilasters of its piers stand a block out from the deck.
-            Kind::Bridge => bed + 1.0,
+            Kind::Bridge => bed + TIED_OUT + 0.5,
             // Near a portal the hill over the tunnel is graded back, as far out as its slope runs.
             Kind::Tunnel => bed + 3.0 + PORTAL_GRADE.saturating_sub(to_mouth(i)) as f64 * PORTAL_SPREAD,
         })
@@ -634,20 +645,22 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
         let (first, last, _) = runs[run_of[i]];
         match prof.kind[i] {
             Kind::Open => {
-                if off <= bed {
+                if off <= bed + WALK {
                     w.bed(x, z, rail);
-                } else if off <= bed + SHOULDER {
+                } else if off <= bed + WALK + SHOULDER {
                     w.shoulder(x, z, rail);
                 } else {
-                    w.slope(x, z, rail, off - bed);
+                    w.slope(x, z, rail, off - bed - WALK);
                 }
             }
             Kind::Bridge => {
                 let design = bridges[&first].design;
                 let part = bridges[&first].parts[i - first];
-                if off > bed {
+                // An arch bridge's deck is wider: its arches stand outside the overhead line's masts.
+                let width = design.width(bed);
+                if off > width {
                     // Beside a viaduct's deck: a course of dressed stone along it, and its piers stand out as pilasters.
-                    if design == Design::Stone {
+                    if design == Design::Stone && off <= bed + 1.0 {
                         match part {
                             Some(_) => w.set(x, z, rail - 1, rail - 1, CORNICE),
                             None => w.fill(x, z, rail - 1, MASONRY, MASONRY, PIER_DEPTH),
@@ -659,10 +672,10 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 w.set(x, z, rail - 1, rail - 1, DECK);
                 w.mark(x, z, Col::Deck);
                 match part {
-                    Some((s, len)) => design.span(w, x, z, rail, s, len, off, bed),
+                    Some((s, len)) => design.span(w, x, z, rail, s, len, off, width),
                     None => {
                         let end = i - first < PIER || last - i < PIER || !design.slender();
-                        design.pier(w, x, z, rail, off, bed, end)
+                        design.pier(w, x, z, rail, off, width, end)
                     }
                 }
             }
@@ -727,12 +740,32 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             crown[k..k + len].fill(high);
             k += len;
         }
+        let last = first + bridge.parts.len() - 1;
+        let tied = bridge.design == Design::Tied;
         for side in [-edge, edge] {
-            for (x, z, i) in beside(pts, &tan, first, first + bridge.parts.len() - 1, side) {
-                bridge.design.edge(w, x, z, rail_at(i), crown[i - first], bridge.parts[i - first], tan[i]);
-                // A noise barrier on a bridge is of glass, over the parapet.
-                if barrier[i] && bridge.design != Design::Truss {
+            for (x, z, i) in beside(pts, &tan, first, last, side) {
+                if tied {
+                    // The railing where a parapet would be, the masts in it; the arches further out.
+                    w.mark(x, z, Col::Parapet);
+                    w.set(x, z, rail_at(i), rail_at(i), RAILING);
+                } else {
+                    bridge.design.edge(w, x, z, rail_at(i), crown[i - first], bridge.parts[i - first], tan[i]);
+                }
+                // A noise barrier on a bridge is of glass, over the parapet, where the line runs along a grid axis:
+                // slanted, its panes would stand in steps.
+                let axial = tan[i].x.abs().max(tan[i].z.abs()) > 0.97;
+                if barrier[i] && bridge.design != Design::Truss && axial {
                     w.set(x, z, rail_at(i) + 1, rail_at(i) + 2, BARRIER_GLASS);
+                }
+            }
+        }
+        if tied {
+            let out = bridge.design.width(bed) - EDGE_IN;
+            for side in [-out, out] {
+                for (x, z, i) in beside(pts, &tan, first, last, side) {
+                    if bridge.parts[i - first].is_some() {
+                        bridge.design.edge(w, x, z, rail_at(i), crown[i - first], bridge.parts[i - first], tan[i]);
+                    }
                 }
             }
         }

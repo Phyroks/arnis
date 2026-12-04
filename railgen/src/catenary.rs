@@ -32,7 +32,7 @@ const MAST: [f64; 2] = [4.0, 3.5];
 /// tunnel's walkway: those stand there anyway.
 const MAST_ON_STRUCTURE: [f64; 2] = [2.8, 2.7];
 /// The cantilever block over the rail, and the contact wire below it.
-const ARM_HEIGHT: i32 = 6;
+const ARM_HEIGHT: i32 = 7;
 const WIRE_BELOW: f64 = 0.6;
 /// Least distance of a mast from any other track's middle: a free block beside its trains.
 const CLEAR: f64 = 3.5;
@@ -326,7 +326,9 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
 /// How far from a track's end the wire of a neighbouring track's cantilever may be taken, and
 /// longest a wire through a turnout may run with no mast between.
 const TURNOUT_REACH: f64 = 18.0;
-const TURNOUT_SPAN: f64 = 48.0;
+const TURNOUT_SPAN: f64 = 64.0;
+/// Farthest beside a track's line, at its end, the cantilever its wire is taken from may lie.
+const TURNOUT_SIDE: f64 = 1.5;
 
 /// The wires of tracks through turnouts and crossovers: between tracks close beside them they have
 /// no room for masts of their own at an end, or none at all. Their wire comes from the cantilever
@@ -337,13 +339,16 @@ fn turnouts(lines: &[Vec<[f64; 3]>], own: &[Vec<usize>], wire_at: &[V2], spans: 
     for (a, p) in wire_at.iter().enumerate() {
         cells.entry(((p.x / 16.0).floor() as i32, (p.z / 16.0).floor() as i32)).or_default().push(a);
     }
-    let nearest = |p: V2, mine: &[usize]| {
+    // Only a cantilever on the track's own line, where the track it branches off or goes on as runs: one over a
+    // track beside it would pull the wire across between the two.
+    let nearest = |p: V2, dir: V2, mine: &[usize]| {
         let (cx, cz) = ((p.x / 16.0).floor() as i32, (p.z / 16.0).floor() as i32);
         (cx - 1..=cx + 1)
             .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
             .filter_map(|c| cells.get(&c))
             .flatten()
             .filter(|a| !mine.contains(a))
+            .filter(|&&a| wire_at[a].sub(p).cross(dir).abs() <= TURNOUT_SIDE)
             .map(|&a| (wire_at[a].sub(p).len(), a))
             .filter(|&(d, _)| d <= TURNOUT_REACH)
             .min_by(|x, y| x.0.total_cmp(&y.0))
@@ -356,22 +361,24 @@ fn turnouts(lines: &[Vec<[f64; 3]>], own: &[Vec<usize>], wire_at: &[V2], spans: 
         }
         let flat = |q: &[f64; 3]| V2::new(q[0], q[2]);
         let (start, end) = (flat(&pts[0]), flat(pts.last().unwrap()));
+        let n = pts.len();
+        let (start_dir, end_dir) = (flat(&pts[1.min(n - 1)]).sub(start).norm(), end.sub(flat(&pts[n.saturating_sub(2)])).norm());
         let mine = &own[k];
         match (mine.first(), mine.last()) {
             (Some(&first), Some(&last)) => {
                 if wire_at[first].sub(start).len() > 4.0 {
-                    if let Some(a) = nearest(start, mine).filter(|&a| wire_at[a].sub(wire_at[first]).len() <= SPAN_MAX) {
+                    if let Some(a) = nearest(start, start_dir, mine).filter(|&a| wire_at[a].sub(wire_at[first]).len() <= SPAN_MAX) {
                         spans.push(span(a, first));
                     }
                 }
                 if wire_at[last].sub(end).len() > 4.0 {
-                    if let Some(b) = nearest(end, mine).filter(|&b| wire_at[b].sub(wire_at[last]).len() <= SPAN_MAX) {
+                    if let Some(b) = nearest(end, end_dir, mine).filter(|&b| wire_at[b].sub(wire_at[last]).len() <= SPAN_MAX) {
                         spans.push(span(last, b));
                     }
                 }
             }
             _ => {
-                let (Some(a), Some(b)) = (nearest(start, mine), nearest(end, mine)) else { continue };
+                let (Some(a), Some(b)) = (nearest(start, start_dir, mine), nearest(end, end_dir, mine)) else { continue };
                 let (pa, pb) = (wire_at[a], wire_at[b]);
                 let chord = pb.sub(pa);
                 let len = chord.len();
