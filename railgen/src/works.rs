@@ -46,9 +46,9 @@ const PIER: usize = 4;
 const ARCH_HEIGHT: f64 = 10.0;
 const HIGH_ARCH_HEIGHT: f64 = 20.0;
 /// Blocks of water from which a bridge is a row of trusses.
-const WIDE_WATER: usize = 40;
-/// Shortest and longest bridge that crosses its water in one span under an arch.
-const TIED: (usize, usize) = (28, 72);
+const WIDE_WATER: usize = 120;
+/// Shortest bridge whose deck hangs from an arch, and the longest that crosses a dry valley so.
+const TIED: (usize, usize) = (28, 80);
 /// Length and height of one field of a truss; trains pass under its top.
 const PANEL: usize = 8;
 /// How far inside the bed's edge parapets, trusses and arches stand, clear of the trains.
@@ -148,9 +148,11 @@ enum Design {
 impl Design {
     /// For a bridge `len` long, at most `height` over the ground, with `wet` blocks of water.
     fn of(len: usize, height: f64, wet: usize) -> Self {
-        if wet >= WIDE_WATER || (wet > 0 && len > TIED.1 && height < ARCH_HEIGHT) {
+        // Over water the deck hangs from arches, span after span; only the widest waters get trusses. A dry valley
+        // of a fitting width is crossed that way as well, every other one.
+        if wet >= WIDE_WATER {
             Design::Truss
-        } else if wet > 0 && len >= TIED.0 && len <= TIED.1 {
+        } else if len >= TIED.0 && (wet > 0 || (len <= TIED.1 && height < HIGH_ARCH_HEIGHT && len % 2 == 0)) {
             Design::Tied
         } else if height >= HIGH_ARCH_HEIGHT {
             Design::Concrete
@@ -162,13 +164,13 @@ impl Design {
     }
 
     /// Blocks from one pier to the next, about.
-    fn bay(self, len: usize) -> usize {
+    fn bay(self) -> usize {
         match self {
             Design::Girder => 16,
             Design::Stone => 14,
             Design::Concrete => 32,
             Design::Truss => 32,
-            Design::Tied => len,
+            Design::Tied => 56,
         }
     }
 
@@ -322,7 +324,7 @@ impl Bridge {
     fn new(len: usize, height: f64, wet: usize) -> Self {
         let design = Design::of(len, height, wet);
         // Piers at both ends and evenly between.
-        let spans = ((len.saturating_sub(PIER) as f64 / design.bay(len) as f64).round() as usize).max(1);
+        let spans = ((len.saturating_sub(PIER) as f64 / design.bay() as f64).round() as usize).max(1);
         let free = len.saturating_sub((spans + 1) * PIER);
         let mut parts = vec![None; len];
         let mut at = PIER;
