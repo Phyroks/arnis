@@ -87,8 +87,16 @@ const GIRDER: &str = "minecraft:polished_andesite";
 const LIGHT: &str = "minecraft:sea_lantern";
 const CONCRETE: &str = "minecraft:white_concrete";
 const RAILING: &str = "minecraft:iron_bars";
-const STEEL: &str = "minecraft:red_nether_bricks";
-const STEEL_POST: &str = "minecraft:red_nether_brick_wall";
+const STEEL: &str = "minecraft:polished_deepslate";
+const STEEL_POST: &str = "minecraft:polished_deepslate_wall";
+const STEEL_STEP: &str = "minecraft:polished_deepslate_stairs";
+/// The cap of a pier under a beam's bearings, and the course of dressed stone along a viaduct's deck.
+const PIER_CAP: &str = "minecraft:smooth_stone";
+const CORNICE: &str = "minecraft:stone_brick_slab[type=top]";
+const PILLAR_CAP: &str = "minecraft:stone_brick_slab";
+/// How far inside the deck's edge a concrete viaduct's box girder and its piers end: the deck reaches out over them.
+const BOX_IN: f64 = 1.5;
+const BOX_PIER_IN: f64 = 2.5;
 const HANGER: &str = "minecraft:chain";
 
 const ARCH_RING: &str = "minecraft:polished_andesite";
@@ -109,12 +117,17 @@ fn vault(off: f64, bed: f64) -> i32 {
 /// Noise barriers: how far beyond the bed they stand, their height
 /// over the rail, the blocks from post to post, and how deep a cutting needs none.
 const BARRIER_OUT: f64 = 1.2;
-const BARRIER_HEIGHT: i32 = 3;
+const BARRIER_HEIGHT: i32 = 4;
 const BARRIER_BAY: usize = 5;
 const BARRIER_CUTTING: f64 = 3.0;
 const BARRIER_FOOT: &str = "minecraft:light_gray_concrete";
 const BARRIER_PANEL: &str = "minecraft:green_terracotta";
-const BARRIER_POST: &str = "minecraft:polished_andesite";
+const BARRIER_BAND: &str = "minecraft:lime_terracotta";
+const BARRIER_POST: &str = "minecraft:gray_concrete";
+/// How far beside the bed its ballast falls away a block: the shoulder of the bed, and in a cutting its ditch.
+const SHOULDER: f64 = 1.2;
+/// Widest strip between two station tracks that is ballast like them.
+const BETWEEN: i32 = 8;
 const BARRIER_GLASS: &str = "minecraft:light_gray_stained_glass";
 
 /// What a bridge looks like, after what it crosses.
@@ -153,54 +166,108 @@ impl Design {
         match self {
             Design::Girder => 16,
             Design::Stone => 14,
-            Design::Concrete => 28,
+            Design::Concrete => 32,
             Design::Truss => 32,
             Design::Tied => len,
         }
     }
 
-    fn pier(self) -> &'static str {
+    fn masonry(self) -> &'static str {
         if matches!(self, Design::Concrete | Design::Tied) { CONCRETE } else { MASONRY }
     }
 
     fn parapet(self) -> &'static str {
-        if matches!(self, Design::Concrete | Design::Tied) { RAILING } else { PARAPET }
+        if self == Design::Stone { PARAPET } else { RAILING }
+    }
+
+    /// Whether the deck reaches out over what carries it: piers narrower than the deck between the abutments.
+    fn slender(self) -> bool {
+        self != Design::Stone
+    }
+
+    /// A pier in one column `off` from the middle; `end` at the bridge's ends, where it is an abutment as wide as
+    /// the deck.
+    fn pier(self, w: &mut Works, x: i32, z: i32, rail: i32, off: f64, bed: f64, end: bool) {
+        let block = self.masonry();
+        match self {
+            Design::Stone => w.fill(x, z, rail - 2, block, block, PIER_DEPTH),
+            Design::Concrete | Design::Tied => {
+                if end || off <= bed - BOX_PIER_IN {
+                    w.fill(x, z, rail - 2, block, block, PIER_DEPTH);
+                } else if off <= bed - BOX_IN {
+                    // The box girder at its deepest, over the pier.
+                    w.set(x, z, rail - 6, rail - 2, block);
+                } else {
+                    w.set(x, z, rail - 2, rail - 2, block);
+                }
+            }
+            Design::Girder | Design::Truss => {
+                let beam = if self == Design::Truss { STEEL } else { GIRDER };
+                if off > bed - 1.0 {
+                    // The main girders run on over the pier.
+                    w.set(x, z, rail - 3, rail - 2, STEEL);
+                    if end {
+                        w.fill(x, z, rail - 4, block, block, PIER_DEPTH);
+                    }
+                } else {
+                    w.fill(x, z, rail - 4, block, block, PIER_DEPTH);
+                    w.set(x, z, rail - 3, rail - 3, PIER_CAP);
+                    w.set(x, z, rail - 2, rail - 2, beam);
+                }
+            }
+        }
     }
 
     /// What carries the deck in one column of a span, block `s` of `len`.
-    fn span(self, w: &mut Works, x: i32, z: i32, rail: i32, s: usize, len: usize) {
+    fn span(self, w: &mut Works, x: i32, z: i32, rail: i32, s: usize, len: usize, off: f64, bed: f64) {
         match self {
-            Design::Girder => w.set(x, z, rail - 2, rail - 2, GIRDER),
-            Design::Stone | Design::Concrete => {
-                // Stone arches are half circles; concrete ones rise a quarter of their width.
-                let half = len as f64 / 2.0;
-                let rise = if self == Design::Stone { half } else { half / 2.0 };
-                let radius = (half * half + rise * rise) / (2.0 * rise);
-                let from_crown = s as f64 + 0.5 - half;
-                let drop = radius - (radius * radius - from_crown * from_crown).max(0.0).sqrt();
-                // Solid from the arch up to the deck; a stone arch shows its ring of dressed stone.
-                let soffit = rail - 3 - drop.floor() as i32;
-                w.set(x, z, soffit, rail - 2, self.pier());
-                if self == Design::Stone {
-                    w.set(x, z, soffit, soffit, ARCH_RING);
+            // Two plate girders under the deck's edges, cross girders between them.
+            Design::Girder | Design::Truss => {
+                let beam = if self == Design::Truss { STEEL } else { GIRDER };
+                if off > bed - 1.0 {
+                    w.set(x, z, rail - 3, rail - 2, STEEL);
+                } else {
+                    w.set(x, z, rail - 2 - i32::from(s % 4 == 0), rail - 2, beam);
                 }
             }
-            Design::Truss => w.set(x, z, rail - 2, rail - 2, STEEL),
+            Design::Stone => {
+                // Half circles, solid from the arch up to the deck, with a ring of dressed stone.
+                let half = len as f64 / 2.0;
+                let from_crown = s as f64 + 0.5 - half;
+                let drop = half - (half * half - from_crown * from_crown).max(0.0).sqrt();
+                let soffit = rail - 3 - drop.floor() as i32;
+                w.set(x, z, soffit, rail - 2, MASONRY);
+                w.set(x, z, soffit, soffit, ARCH_RING);
+            }
+            Design::Concrete => {
+                // A box girder, deeper toward its piers, the deck reaching out over it either side.
+                let t = (2.0 * (s as f64 + 0.5) / len as f64 - 1.0).abs();
+                let depth = 2 + (3.0 * t * t).round() as i32;
+                let low = if off <= bed - BOX_IN { rail - 1 - depth } else { rail - 2 };
+                w.set(x, z, low, rail - 2, CONCRETE);
+            }
             Design::Tied => w.set(x, z, rail - 3, rail - 2, CONCRETE),
         }
     }
 
     /// What stands on the deck's edge at one block of the bridge, clear of the trains: a
-    /// parapet, a truss, an arch. `part` is the block's place in its span, none on a pier.
-    fn edge(self, w: &mut Works, x: i32, z: i32, rail: i32, part: Option<(usize, usize)>, ahead: V2) {
+    /// parapet, a truss, an arch. `part` is the block's place in its span, none on a pier; `crown` the highest
+    /// the rail lies in that span, from which a truss or an arch is measured: on a climbing track it stays level.
+    #[allow(clippy::too_many_arguments)]
+    fn edge(self, w: &mut Works, x: i32, z: i32, rail: i32, crown: i32, part: Option<(usize, usize)>, ahead: V2) {
         let Some((s, len)) = part.filter(|_| matches!(self, Design::Truss | Design::Tied)) else {
             w.mark(x, z, Col::Parapet);
+            if self == Design::Stone && part.is_none() {
+                // Over each pier the parapet has a pillar.
+                w.set(x, z, rail, rail, MASONRY);
+                return w.set(x, z, rail + 1, rail + 1, PILLAR_CAP);
+            }
             return w.set(x, z, rail, rail, self.parapet());
         };
         let from_end = s.min(len - 1 - s);
         match self {
             Design::Truss => {
-                let (top, field, t) = (rail + PANEL as i32, from_end / PANEL, (from_end % PANEL) as i32);
+                let (top, field, t) = (crown + PANEL as i32, from_end / PANEL, (from_end % PANEL) as i32);
                 w.set(x, z, rail - 1, rail - 1, STEEL);
                 w.set(x, z, top, top, STEEL);
                 // An overhead line mast may stand in place of a post, joined to the truss above.
@@ -220,8 +287,8 @@ impl Design {
                         (false, _, true) => "south",
                         (false, _, false) => "north",
                     };
-                    let step = format!("minecraft:red_nether_brick_stairs[facing={facing}]");
-                    w.set(x, z, rail + web - 1, rail + web - 1, &step);
+                    let step = format!("{STEEL_STEP}[facing={facing}]");
+                    w.set(x, z, crown + web - 1, crown + web - 1, &step);
                 }
             }
             _ => {
@@ -235,9 +302,9 @@ impl Design {
                 // The arch reaches down to its neighbour toward the nearer end, so it has no gap.
                 let outer = if from_end == 0 { 0 } else { arch(from_end - 1) + 1 };
                 let (top, foot) = (arch(s), outer.min(arch(s)));
-                w.set(x, z, rail + foot, rail + top, CONCRETE);
+                w.set(x, z, if foot == 0 { rail } else { crown + foot }, crown + top, CONCRETE);
                 if from_end % 4 == 2 {
-                    w.set(x, z, rail + 1, rail + foot - 1, HANGER);
+                    w.set(x, z, rail + 1, crown + foot - 1, HANGER);
                 }
             }
         }
@@ -307,6 +374,8 @@ pub struct Works {
     /// The rooms of tunnels, cleared after everything else: a tunnel crossing another must not wall
     /// up its room.
     rooms: Vec<Op>,
+    /// The columns of station tracks' ballast, with the rail's height.
+    ballasted: HashMap<(i32, i32), i32>,
 }
 
 impl Works {
@@ -376,6 +445,36 @@ impl Works {
         self.cut(x, z, rail + (out / cut).floor() as i32, Some(NATURAL));
     }
 
+    /// Ballast between station tracks that lie close beside each other, where grass would be left in strips and
+    /// wedges: a station's tracks lie in one field of ballast.
+    pub fn ballast_between(&mut self) {
+        let mut more: Vec<(i32, i32, i32)> = Vec::new();
+        for (&(x, z), &rail) in &self.ballasted {
+            for (dx, dz) in [(1, 0), (0, 1)] {
+                let at = |k: i32| self.ballasted.get(&(x + dx * k, z + dz * k));
+                if at(1).is_some() {
+                    continue;
+                }
+                if let Some(k) = (2..=BETWEEN + 1).find(|&k| at(k).is_some()).filter(|&k| at(k) == Some(&rail)) {
+                    more.extend((1..k).map(|j| (x + dx * j, z + dz * j, rail)));
+                }
+            }
+        }
+        more.sort_unstable();
+        more.dedup();
+        for (x, z, rail) in more {
+            self.set(x, z, rail - 2, rail - 2, STONE);
+            self.set(x, z, rail - 1, rail - 1, GRAVEL);
+        }
+    }
+
+    /// The column next to a bed: its ballast falls away a block there, on an embankment its shoulder, in a cutting
+    /// the ditch along its foot.
+    fn shoulder(&mut self, x: i32, z: i32, rail: i32) {
+        self.fill(x, z, rail - 2, STONE, GRAVEL, FILL_DEPTH);
+        self.cut(x, z, rail - 1, Some(GRAVEL));
+    }
+
     pub fn len(&self) -> usize {
         self.ops.len() + self.rooms.len()
     }
@@ -418,6 +517,7 @@ pub fn ballast(w: &mut Works, pts: &[[f64; 3]]) {
                     let (x, z) = (block(p.x) + dx, block(p.z) + dz);
                     let near = V2::new(x as f64, z as f64).sub(p).len() <= BALLAST;
                     if near && done.insert((x, z)) {
+                        w.ballasted.insert((x, z), rail);
                         w.set(x, z, rail - 2, rail - 2, STONE);
                         w.set(x, z, rail - 1, rail - 1, GRAVEL);
                     }
@@ -455,7 +555,8 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 // out costs nothing where the slope has met the ground: a cut over it or a fill under it does nothing.
                 (bed + 6.0 + REACH_PER_DEPTH * near).min(REACH_MAX)
             }
-            Kind::Bridge => bed,
+            // A viaduct's cornice and the pilasters of its piers stand a block out from the deck.
+            Kind::Bridge => bed + 1.0,
             // Near a portal the hill over the tunnel is graded back, as far out as its slope runs.
             Kind::Tunnel => bed + 3.0 + PORTAL_GRADE.saturating_sub(to_mouth(i)) as f64 * PORTAL_SPREAD,
         })
@@ -517,7 +618,13 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
         .map(|&(first, last, _)| {
             let height = depth[first..=last].iter().fold(0.0, |a: f64, &b| a.max(b));
             let wet = prof.wet[first..=last].iter().filter(|&&w| w).count();
-            (first, Bridge::new(last - first + 1, height, wet))
+            let bridge = Bridge::new(last - first + 1, height, wet);
+            if std::env::var_os("RAILGEN_BRIDGES").is_some() {
+                let (a, b) = (pts[first], pts[last]);
+                let name = ["girder", "stone", "concrete", "truss", "tied"][bridge.design as usize];
+                eprintln!("{name} {},{},{},{},{}", block(a.x), block(a.z), block(b.x), block(b.z), rail_at(first));
+            }
+            (first, bridge)
         })
         .collect();
     for ((x, z), (off, i)) in sorted {
@@ -527,25 +634,34 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             Kind::Open => {
                 if off <= bed {
                     w.bed(x, z, rail);
+                } else if off <= bed + SHOULDER {
+                    w.shoulder(x, z, rail);
                 } else {
                     w.slope(x, z, rail, off - bed);
                 }
             }
             Kind::Bridge => {
+                let design = bridges[&first].design;
+                let part = bridges[&first].parts[i - first];
                 if off > bed {
+                    // Beside a viaduct's deck: a course of dressed stone along it, and its piers stand out as pilasters.
+                    if design == Design::Stone {
+                        match part {
+                            Some(_) => w.set(x, z, rail - 1, rail - 1, CORNICE),
+                            None => w.fill(x, z, rail - 1, MASONRY, MASONRY, PIER_DEPTH),
+                        }
+                    }
                     continue;
                 }
-                let design = bridges[&first].design;
                 w.cut(x, z, rail, None);
                 w.set(x, z, rail - 1, rail - 1, DECK);
                 w.mark(x, z, Col::Deck);
-                match bridges[&first].parts[i - first] {
-                    Some((s, len)) => design.span(w, x, z, rail, s, len),
-                    // Under beams and trusses the piers are narrower than the deck.
-                    None if off > bed - 1.0 && !matches!(design, Design::Stone | Design::Concrete) => {
-                        w.set(x, z, rail - 2, rail - 2, GIRDER)
+                match part {
+                    Some((s, len)) => design.span(w, x, z, rail, s, len, off, bed),
+                    None => {
+                        let end = i - first < PIER || last - i < PIER || !design.slender();
+                        design.pier(w, x, z, rail, off, bed, end)
                     }
-                    None => w.fill(x, z, rail - 2, design.pier(), design.pier(), PIER_DEPTH),
                 }
             }
             Kind::Tunnel => {
@@ -597,9 +713,21 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             let q = pts[i].add(tan[i].right().scale(v));
             (block(q.x), block(q.z))
         };
+        // The highest the rail lies in each span.
+        let mut crown: Vec<i32> = (0..bridge.parts.len()).map(|k| rail_at(first + k)).collect();
+        let mut k = 0;
+        while k < crown.len() {
+            let Some((0, len)) = bridge.parts[k] else {
+                k += 1;
+                continue;
+            };
+            let high = crown[k..k + len].iter().copied().max().unwrap_or(crown[k]);
+            crown[k..k + len].fill(high);
+            k += len;
+        }
         for side in [-edge, edge] {
             for (x, z, i) in beside(pts, &tan, first, first + bridge.parts.len() - 1, side) {
-                bridge.design.edge(w, x, z, rail_at(i), bridge.parts[i - first], tan[i]);
+                bridge.design.edge(w, x, z, rail_at(i), crown[i - first], bridge.parts[i - first], tan[i]);
                 // A noise barrier on a bridge is of glass, over the parapet.
                 if barrier[i] && bridge.design != Design::Truss {
                     w.set(x, z, rail_at(i) + 1, rail_at(i) + 2, BARRIER_GLASS);
@@ -610,7 +738,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
         for (k, part) in bridge.parts.iter().enumerate() {
             let post = part.is_some_and(|(s, len)| s.min(len - 1 - s) % PANEL == 0);
             if bridge.design == Design::Truss && post {
-                let top = rail_at(first + k) + PANEL as i32;
+                let top = crown[k] + PANEL as i32;
                 for step in 0..=(4.0 * edge) as usize {
                     let (x, z) = at(first + k, step as f64 / 2.0 - edge);
                     w.set(x, z, top, top, STEEL);
@@ -637,7 +765,14 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                 let rail = rail_at(k);
                 w.mark(x, z, Col::Wall);
                 w.fill(x, z, rail, BARRIER_FOOT, BARRIER_FOOT, 8);
-                w.set(x, z, rail + 1, rail + BARRIER_HEIGHT, if k % BARRIER_BAY == 0 { BARRIER_POST } else { BARRIER_PANEL });
+                // Posts with panels between: two shades of green, and glass on top that lets the light through.
+                if k % BARRIER_BAY == 0 {
+                    w.set(x, z, rail + 1, rail + BARRIER_HEIGHT, BARRIER_POST);
+                } else {
+                    w.set(x, z, rail + 1, rail + BARRIER_HEIGHT - 2, BARRIER_PANEL);
+                    w.set(x, z, rail + BARRIER_HEIGHT - 1, rail + BARRIER_HEIGHT - 1, BARRIER_BAND);
+                    w.set(x, z, rail + BARRIER_HEIGHT, rail + BARRIER_HEIGHT, BARRIER_GLASS);
+                }
             }
         }
         i += 1;

@@ -31,9 +31,45 @@ const APRON: f64 = 5.0;
 const SLOPES: f64 = 24.0;
 
 const PLATFORM_BODY: &str = "minecraft:stone_bricks";
-const PLATFORM_TOP: &str = "minecraft:smooth_stone";
+/// A platform's top: a white edge along the tracks, paving between.
+const PLATFORM_EDGE: &str = "minecraft:white_concrete";
+const PLATFORM_TOP: &str = "minecraft:polished_andesite";
 const LAMP_POST: &str = "minecraft:andesite_wall";
 const LAMP: &str = "minecraft:lantern";
+/// A platform's roof: steel posts along its middle, a white roof with a strip of glass over them, lamps under it.
+/// It lies under the overhead line's cantilevers, whose masts stand through it.
+const ROOF_HEIGHT: i32 = 5;
+const ROOF_BAY: i64 = 8;
+const ROOF_POST: &str = "minecraft:polished_deepslate_wall";
+const ROOF_BEAM: &str = "minecraft:polished_deepslate";
+const ROOF: &str = "minecraft:smooth_quartz_slab[type=top]";
+const ROOF_LIGHT: &str = "minecraft:light_gray_stained_glass";
+const ROOF_LAMP: &str = "minecraft:lantern[hanging=true]";
+
+/// One platform in a station's frame: from `u.0` through `u.1` along, between `v.0` and `v.1` across, roofed
+/// along `roof`.
+struct Island {
+    u: (f64, f64),
+    v: (f64, f64),
+    roof: Option<(f64, f64)>,
+}
+
+impl Island {
+    /// The platform between an inner and an outer track on the side `side` of a station's middle.
+    fn between(side: f64, u: (f64, f64), roof: Option<(f64, f64)>) -> Self {
+        let (lo, hi) = (HALF + GAP + 0.6, OUTER - GAP - 0.6);
+        Self { u, v: if side > 0.0 { (lo, hi) } else { (-hi, -lo) }, roof }
+    }
+
+    /// The platform across the buffers of a terminus, `half` wide either side.
+    fn head(half: f64) -> Self {
+        Self { u: (-10.0, 0.49), v: (-half - 0.01, half + 0.01), roof: None }
+    }
+
+    fn has(&self, pu: f64, pv: f64) -> bool {
+        pu >= self.u.0 && pu <= self.u.1 && pv > self.v.0 && pv < self.v.1
+    }
+}
 
 /// Where a line joins a station: the nodes of the track leaving (on the right, going out) and of
 /// the one arriving.
@@ -86,10 +122,10 @@ impl Frame {
     }
 
     /// Levels the ground for `u0..=u1`, `v0..=v1` and slopes it to the terrain around.
-    /// `platform` says which columns are raised to a platform.
+    /// `platforms` are raised over it.
     /// `level` is the whole width that is level here: beyond `v` another part of the station
     /// levels it, and the slopes begin outside of it.
-    fn ground(&self, w: &mut Works, u: (f64, f64), v: (f64, f64), level: (f64, f64), platform: impl Fn(f64, f64) -> bool) {
+    fn ground(&self, w: &mut Works, u: (f64, f64), v: (f64, f64), level: (f64, f64), platforms: &[Island]) {
         let corners = [self.at(u.0, level.0), self.at(u.1, level.0), self.at(u.0, level.1), self.at(u.1, level.1)];
         let min = |i: usize| corners.iter().map(|c| c[i]).fold(f64::MAX, f64::min) - SLOPES;
         let max = |i: usize| corners.iter().map(|c| c[i]).fold(f64::MIN, f64::max) + SLOPES;
@@ -110,13 +146,30 @@ impl Frame {
                 }
                 // Level ground with the land's own cover; ballast follows under the tracks alone.
                 w.slope(x, z, self.h, 0.0);
-                if platform(pu, pv) {
-                    // Its top a block over the rail's, level with a carriage floor.
+                let on = |pu: f64, pv: f64| platforms.iter().any(|p| p.has(pu, pv));
+                if let Some(island) = platforms.iter().find(|p| p.has(pu, pv)) {
+                    // Its top a block over the rail's, level with a carriage floor; white where it ends.
+                    let inside = on(pu + 1.0, pv) && on(pu - 1.0, pv) && on(pu, pv + 1.0) && on(pu, pv - 1.0);
                     w.set(x, z, self.h, self.h, PLATFORM_BODY);
-                    w.set(x, z, self.h + 1, self.h + 1, PLATFORM_TOP);
+                    w.set(x, z, self.h + 1, self.h + 1, if inside { PLATFORM_TOP } else { PLATFORM_EDGE });
                     w.mark(x, z, Col::Platform);
-                    let lit = (pu.round() as i64).rem_euclid(16) == 8 && (pv.abs() - (HALF + OUTER) / 2.0).abs() < 0.1;
-                    if lit {
+                    let middle = (pv - (island.v.0 + island.v.1) / 2.0).abs() < 0.5;
+                    let along = pu.round() as i64;
+                    let top = self.h + ROOF_HEIGHT;
+                    if island.roof.is_some_and(|(from, to)| pu >= from && pu <= to) {
+                        if !middle {
+                            w.set(x, z, top, top, ROOF);
+                        } else if along.rem_euclid(ROOF_BAY) == ROOF_BAY / 2 {
+                            w.mark(x, z, Col::Wall);
+                            w.set(x, z, self.h + 2, top - 1, ROOF_POST);
+                            w.set(x, z, top, top, ROOF_BEAM);
+                        } else {
+                            w.set(x, z, top, top, ROOF_LIGHT);
+                            if along.rem_euclid(ROOF_BAY) == 0 {
+                                w.set(x, z, top - 1, top - 1, ROOF_LAMP);
+                            }
+                        }
+                    } else if middle && along.rem_euclid(16) == 8 {
                         w.mark(x, z, Col::Wall);
                         w.set(x, z, self.h + 2, self.h + 4, LAMP_POST);
                         w.set(x, z, self.h + 5, self.h + 5, LAMP);
@@ -131,11 +184,6 @@ fn rail(extra: &[(&'static str, &str)]) -> Tags {
     let mut t = tags(&[("railway", "rail")]);
     t.extend(tags(extra));
     t
-}
-
-/// Whether `v` lies on one of the two platforms between an inner and an outer track.
-fn between_tracks(v: f64) -> bool {
-    v.abs() > HALF + GAP + 0.6 && v.abs() < OUTER - GAP - 0.6
 }
 
 /// A through station at lattice point `at`: the two line tracks run through the middle, an
@@ -196,7 +244,7 @@ pub fn crossover(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64)
     net.signal(fwd, f.at(-CROSSOVER_HALF + 4.0, HALF), false, entry("A"));
     net.signal(bwd, f.at(CROSSOVER_HALF - 4.0, -HALF), false, entry("F"));
     let wide = (-HALF - APRON, HALF + APRON);
-    f.ground(w, (-port, port), wide, wide, |_, _| false);
+    f.ground(w, (-port, port), wide, wide, &[]);
     for track in [fwd, bwd] {
         let pts = net.tracks[track].pts.clone();
         crate::works::ballast(w, &pts);
@@ -268,7 +316,10 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
         net.station(at, name);
     }
     let wide = (-outer - APRON, outer + APRON);
-    f.ground(w, (-port, port), wide, wide, |u, v| platforms && u.abs() <= half && between_tracks(v));
+    // Roofed along their middle, where the trains' doors are.
+    let roof = Some((-half + 20.0, half - 20.0));
+    let islands = if platforms { vec![Island::between(1.0, (-half, half), roof), Island::between(-1.0, (-half, half), roof)] } else { vec![] };
+    f.ground(w, (-port, port), wide, wide, &islands);
     (back, front)
 }
 
@@ -303,12 +354,14 @@ pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end:
     net.stop(tracks[0], f.at(u(2.0 + HEAD_CLEAR), v(BAY)), true, name, platform);
     // The platform between the outer track and the bay track, and level ground out to the port.
     let (lo, hi) = (OUTER + GAP + 0.6, BAY - GAP - 0.6);
-    let across = |y: f64| side * y;
     let wide = if side > 0.0 { (OUTER, BAY_PORT_SIDE + APRON) } else { (-BAY_PORT_SIDE - APRON, -OUTER) };
-    f.ground(w, (-THROUGH_PORT, THROUGH_PORT), wide, wide, |pu, pv| {
-        let along = end * pu;
-        along >= 4.0 && along <= half && across(pv) > lo && across(pv) < hi
-    });
+    let turned = |a: f64, b: f64| if end > 0.0 { (a, b) } else { (-b, -a) };
+    let island = Island {
+        u: turned(4.0, half),
+        v: if side > 0.0 { (lo, hi) } else { (-hi, -lo) },
+        roof: Some(turned(12.0, 36.0)),
+    };
+    f.ground(w, (-THROUGH_PORT, THROUGH_PORT), wide, wide, &[island]);
     for track in &pieces {
         crate::works::ballast(w, track);
     }
@@ -348,9 +401,10 @@ pub fn branch_end(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &st
     crate::works::ballast(w, &f.straight(fan.1, END_PORT, 0.0));
     net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
     let wide = (-END_TRACK - APRON - 3.0, END_TRACK + APRON + 3.0);
-    f.ground(w, (-12.0, END_PORT), wide, wide, |u, v| {
-        (u >= 4.0 && u <= platform_end && v.abs() < END_TRACK - GAP - 0.6) || (u < stop - GAP + 0.5 && u >= -10.0 && v.abs() <= END_TRACK + 3.0)
-    });
+    // One platform between the tracks, reaching back to the one across their ends.
+    let across = END_TRACK - GAP - 0.6;
+    let island = Island { u: (0.0, platform_end), v: (-across, across), roof: Some((20.0, 68.0)) };
+    f.ground(w, (-12.0, END_PORT), wide, wide, &[island, Island::head(END_TRACK + 3.0)]);
     port
 }
 
@@ -456,10 +510,10 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
     let wide = (-OUTER - APRON, TERMINUS_WIDTH - OUTER - APRON);
     let level = (wide.0 + beside.min(0.0), wide.1 + beside.max(0.0));
 
-    f.ground(w, (-12.0, port_at), wide, level, |u, v| {
-        // Two platforms between the tracks and one across their ends.
-        (u >= 4.0 && u <= platform_end && between_tracks(v)) || (u < stop - GAP + 0.5 && u >= -10.0 && v.abs() <= OUTER + 3.0)
-    });
+    // Two platforms between the tracks and one across their ends; roofed from the buffers out, as a terminus is.
+    let (along, roof) = ((0.0, platform_end), Some((4.0, 60.0)));
+    let islands = [Island::between(1.0, along, roof), Island::between(-1.0, along, roof), Island::head(OUTER + 3.0)];
+    f.ground(w, (-12.0, port_at), wide, level, &islands);
     port
 }
 

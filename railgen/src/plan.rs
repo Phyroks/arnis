@@ -1023,6 +1023,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     for track in &net.tracks {
         works::ballast(&mut w, &track.pts);
     }
+    w.ballast_between();
 
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
     if let Ok((legs, _)) = &fast {
