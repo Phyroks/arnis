@@ -46,6 +46,8 @@ const SHIFT: usize = 4;
 /// Longest wire between two masts that had to move: longer, the wire ends at the one and begins
 /// again at the other.
 const SPAN_MAX: f64 = SPAN + 4.0;
+/// The farthest a feeder wire reaches from one mast top to the next, past the masts that take none.
+const FEEDER_MAX: f64 = 3.0 * SPAN_MAX;
 /// How far right of its track a signal or board stands, as Create Managed Railways sets it.
 const SIGNAL_OUT: f64 = 3.0;
 
@@ -306,7 +308,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                         .all(|q| (V2::new(q[0], q[2]).sub(a).cross(chord) / len).abs() <= SAG)
                 };
                 if gap > SPAN_MAX && !(gap <= TURNOUT_SPAN && straight()) {
-                    wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners, &mut feeders);
+                    wire(&std::mem::take(&mut run), &mut arms, &mut spans, &mut tensioners);
                 }
                 run.push((index, here));
                 last_j = j;
@@ -318,8 +320,20 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
             }
             i = next(pts, i);
         }
-        wire(&run, &mut arms, &mut spans, &mut tensioners, &mut feeders);
+        wire(&run, &mut arms, &mut spans, &mut tensioners);
     }
+    // A feeder wire over the masts of a main line, from each to the next of its own that takes one: on past a mast
+    // shared with the track beside and past the end of a wire's run, where it used to break off.
+    for mine in &own {
+        let fed: Vec<usize> = mine.iter().copied().filter(|&a| arms[a].main).collect();
+        for w in fed.windows(2) {
+            let (a, b) = (arms[w[0]].pos, arms[w[1]].pos);
+            if (((a[0] - b[0]).pow(2) + (a[2] - b[2]).pow(2)) as f64).sqrt() <= FEEDER_MAX {
+                feeders.push((w[0], w[1]));
+            }
+        }
+    }
+    join_feeders(&arms, &mut feeders);
     turnouts(&lines, &own, &wire_at, &mut spans);
     let headspans = headspans(&lines, &mut arms, &mut spans, &mut wire_at, &mut taken, &free);
     Catenary { arms, spans, tensioners, feeders, headspans }
@@ -675,14 +689,68 @@ fn turnouts(lines: &[Vec<[f64; 3]>], own: &[Vec<usize>], wire_at: &[V2], spans: 
 /// over the two spans between masts `k` and `k + 1`, which carry an arm for each. The ending
 /// wire goes on to a tensioning device on mast `k + 2`, the beginning one comes from one on mast
 /// `k - 1`.
-fn wire(run: &[(usize, V2)], arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &mut Vec<Tensioner>, feeders: &mut Vec<(usize, usize)>) {
-    // A feeder wire over the masts of a main line, from each to the next of its own.
-    for w in run.windows(2) {
-        let (a, b) = (w[0].0, w[1].0);
-        if arms[a].main && arms[b].main {
-            feeders.push((a, b));
+/// Joins the feeder wires of tracks that run on into each other, a line's into its station's: each track's
+/// ends on the same side, facing alike, nearest first and one wire to each end, with no loop.
+fn join_feeders(arms: &[Arm], feeders: &mut Vec<(usize, usize)>) {
+    let mut degree: HashMap<usize, u32> = HashMap::new();
+    let mut chain: HashMap<usize, usize> = HashMap::new();
+    fn root(chain: &mut HashMap<usize, usize>, a: usize) -> usize {
+        let up = *chain.get(&a).unwrap_or(&a);
+        if up == a {
+            return a;
+        }
+        let top = root(chain, up);
+        chain.insert(a, top);
+        top
+    }
+    for &(a, b) in feeders.iter() {
+        *degree.entry(a).or_default() += 1;
+        *degree.entry(b).or_default() += 1;
+        let (ra, rb) = (root(&mut chain, a), root(&mut chain, b));
+        chain.insert(ra, rb);
+    }
+    let ends: Vec<usize> = (0..arms.len()).filter(|&a| arms[a].main && degree.get(&a).copied().unwrap_or(0) < 2).collect();
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let cell = SPAN_MAX.ceil() as i32;
+    for &a in &ends {
+        grid.entry((arms[a].pos[0].div_euclid(cell), arms[a].pos[2].div_euclid(cell))).or_default().push(a);
+    }
+    let dist = |a: usize, b: usize| {
+        let (p, q) = (arms[a].pos, arms[b].pos);
+        (((p[0] - q[0]).pow(2) + (p[2] - q[2]).pow(2)) as f64).sqrt()
+    };
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for &a in &ends {
+        let (cx, cz) = (arms[a].pos[0].div_euclid(cell), arms[a].pos[2].div_euclid(cell));
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                for &b in grid.get(&(cx + dx, cz + dz)).into_iter().flatten() {
+                    let turn = (arms[a].yaw16 + 16 - arms[b].yaw16) % 16;
+                    // Along the track, not across to a mast beside the next track: the arms point across it.
+                    let yaw = (arms[a].yaw16 as f64 * 22.5).to_radians();
+                    let along = V2::new((arms[b].pos[0] - arms[a].pos[0]) as f64, (arms[b].pos[2] - arms[a].pos[2]) as f64);
+                    let across = (along.x * -yaw.sin() + along.z * yaw.cos()).abs() / along.len().max(1e-6);
+                    if a < b && turn.min(16 - turn) <= 1 && dist(a, b) <= SPAN_MAX && across <= 0.5 {
+                        pairs.push((dist(a, b), a, b));
+                    }
+                }
+            }
         }
     }
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    for (_, a, b) in pairs {
+        let (ra, rb) = (root(&mut chain, a), root(&mut chain, b));
+        if ra == rb || degree.get(&a).copied().unwrap_or(0) >= 2 || degree.get(&b).copied().unwrap_or(0) >= 2 {
+            continue;
+        }
+        chain.insert(ra, rb);
+        *degree.entry(a).or_default() += 1;
+        *degree.entry(b).or_default() += 1;
+        feeders.push((a, b));
+    }
+}
+
+fn wire(run: &[(usize, V2)],arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &mut Vec<Tensioner>) {
     let span = |a: usize, b: usize| Span { a: run[a].0, ia: 0, b: run[b].0, ib: 0 };
     let toward = |from: usize, to: usize| {
         let v = run[to].1.sub(run[from].1);
