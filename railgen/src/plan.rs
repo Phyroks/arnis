@@ -1131,12 +1131,40 @@ fn single_track(net: &mut Net, pts: &[V2], prof: &Profile, start: u64, end: u64,
     let course = order.iter().map(|&i| point(i)).collect();
     let track = net.track(tags(&[("railway", "rail"), ("usage", "branch"), ("ref", line_ref)]), course, start, end);
     let mut k = 1;
+    let mut blocks = Vec::new();
     while (k as f64) * block < n as f64 - block / 2.0 {
         let at = point(k * block as usize);
         let (out, back) = (format!("{}", 2 * k - 1), format!("{}", 2 * k));
         net.signal(track, at, false, Signal::new(system, Role::Main("block"), &out));
         net.signal(track, at, true, Signal::new(system, Role::Main("block"), &back));
+        blocks.push(k as f64 * block);
         k += 1;
+    }
+    // A distant signal a braking distance before each block signal and before the entry signal of
+    // the station ahead, which stands a little inside it; with its beacons. Both ways.
+    for forward in [true, false] {
+        let along = |d: f64| {
+            let i = (d.max(0.0) as usize).min(n - 1);
+            point(if forward { i } else { n - 1 - i })
+        };
+        let mut mains: Vec<(f64, String)> = if forward {
+            blocks.iter().enumerate().map(|(j, &d)| (d, format!("V{}", 2 * j + 1))).collect()
+        } else {
+            blocks.iter().enumerate().rev().map(|(j, &d)| (n as f64 - 1.0 - d, format!("V{}", 2 * j + 2))).collect()
+        };
+        mains.push((n as f64 + station::ENTRY_INSIDE, "Va".to_string()));
+        let mut before = 0.0;
+        for (d, name) in mains {
+            if d - before > BRANCH.braking + 1.0 && d - BRANCH.braking > 16.0 {
+                net.signal(track, along(d - BRANCH.braking), !forward, Signal::new(system, Role::Distant, &name));
+                for (sign, back) in NE3 {
+                    if d - BRANCH.braking - back > 8.0 {
+                        net.board(track, along(d - BRANCH.braking - back), !forward, "railway:signal:distant", sign, None);
+                    }
+                }
+            }
+            before = d;
+        }
     }
     let at = |d: f64| point((d as usize).min(n - 1));
     boards(net, track, n, line_ref, &BRANCH, true, &at);
