@@ -107,6 +107,7 @@ pub struct Catenary {
     tensioners: Vec<Tensioner>,
     /// Feeder wires from the top of one arm's mast to the next one's.
     feeders: Vec<(usize, usize)>,
+    headspans: Vec<Headspan>,
 }
 
 /// Masts of two tracks this near stand as one: the second track's cantilever on the first one's
@@ -320,7 +321,256 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
         wire(&run, &mut arms, &mut spans, &mut tensioners, &mut feeders);
     }
     turnouts(&lines, &own, &wire_at, &mut spans);
-    Catenary { arms, spans, tensioners, feeders }
+    let headspans = headspans(&lines, &mut arms, &mut spans, &mut wire_at, &mut taken, &free);
+    Catenary { arms, spans, tensioners, feeders, headspans }
+}
+
+/// A headspan (Quertragwerk): wires across all tracks between two lattice masts, where tracks lie
+/// too close together for masts between them, as on a station's tracks between turnouts. Each
+/// track's contact wire hangs from it on a dropper.
+struct Headspan {
+    /// The two masts' blocks at the height of the contact wire.
+    a: [i32; 3],
+    b: [i32; 3],
+    /// The arms standing for the hang points, and where each lies from `a` to `b` (0 to 1).
+    hangs: Vec<(usize, f64)>,
+}
+
+/// The block a dropper's arm stands for: no mast of its own, it hangs from a headspan.
+const HANG: &str = "headspan";
+/// How far across a headspan reaches to each side of the track that needs it, and how much
+/// further out its masts stand than the outermost track's middle.
+const HEADSPAN_REACH: f64 = 24.0;
+const HEADSPAN_MAST: f64 = 4.0;
+/// Shortest stretch of track with no wire over it that gets headspans.
+const BARE: usize = 12;
+/// Contact wire on a dropper: this far over the rail it hangs (the mod sets it level with the
+/// mast block the headspan starts at).
+const HANG_HEIGHT: i32 = 6;
+
+/// Headspans over the stretches of track left with no wire: there no mast found room beside the
+/// track, nor did a wire from a turnout reach. A wire that passes under a headspan on its way
+/// from mast to mast hangs from it there too.
+#[allow(clippy::too_many_arguments)]
+fn headspans(
+    lines: &[Vec<[f64; 3]>],
+    arms: &mut Vec<Arm>,
+    spans: &mut Vec<Span>,
+    wire_at: &mut Vec<V2>,
+    taken: &mut std::collections::HashSet<(i32, i32)>,
+    free: &dyn Fn(usize, V2, V2, f64) -> bool,
+) -> Vec<Headspan> {
+    let flat = |q: &[f64; 3]| V2::new(q[0], q[2]);
+    let cell = |p: V2| ((p.x / 8.0).floor() as i32, (p.z / 8.0).floor() as i32);
+    // Every track point by cell, with its height and which track and point it is.
+    let mut points: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
+    for (k, pts) in lines.iter().enumerate() {
+        for (i, p) in pts.iter().enumerate() {
+            points.entry(cell(flat(p))).or_default().push((k, i));
+        }
+    }
+    // Every span by cell, to see which track points have a wire over them.
+    let mut wires: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (s, span) in spans.iter().enumerate() {
+        let (a, b) = (wire_at[span.a], wire_at[span.b]);
+        let steps = (b.sub(a).len() / 4.0).ceil().max(1.0) as usize;
+        for t in 0..=steps {
+            wires.entry(cell(a.add(b.sub(a).scale(t as f64 / steps as f64)))).or_default().push(s);
+        }
+    }
+    let wired = |p: V2, spans: &[Span], wire_at: &[V2]| {
+        wires.get(&cell(p)).is_some_and(|list| {
+            list.iter().any(|&s| segment_distance(p, wire_at[spans[s].a], wire_at[spans[s].b]) <= 1.0)
+        })
+    };
+    let ahead = |pts: &[[f64; 3]], i: usize| {
+        flat(&pts[(i + 1).min(pts.len() - 1)]).sub(flat(&pts[i.saturating_sub(1)])).norm()
+    };
+
+    let mut out: Vec<Headspan> = Vec::new();
+    // Each track's hang points: along its points, the arm.
+    let mut hung: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lines.len()];
+    for (k, pts) in lines.iter().enumerate() {
+        let bare: Vec<bool> = pts.iter().map(|p| !wired(flat(p), spans, wire_at)).collect();
+        let mut i = 0;
+        while i < pts.len() {
+            if !bare[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < pts.len() && bare[i] {
+                i += 1;
+            }
+            let len = i - start;
+            if len < BARE {
+                continue;
+            }
+            let count = len.div_ceil(SPAN as usize).max(1);
+            for c in 0..count {
+                let want = start + ((c as f64 + 0.5) * len as f64 / count as f64) as usize;
+                // Already under a headspan set for a track beside.
+                if hung[k].iter().any(|&(j, _)| j.abs_diff(want) < SPAN as usize / 2) {
+                    continue;
+                }
+                let tries = std::iter::once(want).chain((1..=SHIFT).flat_map(|d| [want.checked_sub(d), Some(want + d)]).flatten());
+                for q in tries.filter(|&q| q < pts.len()) {
+                    if let Some(span) = across(lines, &points, k, q, &ahead, taken, free) {
+                        let rail = span.1.iter().map(|&(j, i, _)| lines[j][i][1]).fold(f64::MIN, f64::max).round() as i32;
+                        let y = rail + HANG_HEIGHT;
+                        let (ma, mb) = span.0;
+                        let (a, b) = ([block(ma.x), y, block(ma.z)], [block(mb.x), y, block(mb.z)]);
+                        for m in [ma, mb] {
+                            taken.insert((block(m.x), block(m.z)));
+                        }
+                        let ab = mb.sub(ma);
+                        let mut hangs = Vec::new();
+                        for &(j, i, at) in &span.1 {
+                            let index = arms.len();
+                            arms.push(Arm {
+                                pos: [block(at.x), y, block(at.z)],
+                                yaw16: 0,
+                                width: 0.0,
+                                stagger: if (i / SPAN as usize) % 2 == 0 { 1 } else { 2 },
+                                second: None,
+                                mast: HANG,
+                                depth: 0.0,
+                                main: false,
+                                shares: false,
+                            });
+                            wire_at.push(at);
+                            hangs.push((index, (at.sub(ma).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0)));
+                            hung[j].push((i, index));
+                        }
+                        out.push(Headspan { a, b, hangs });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // A wire passing under a hang point, from mast to mast, hangs there; the tracks with none get
+    // their wire from hang point to hang point, and on to the nearest arm over them at each end.
+    let mut split: Vec<Span> = Vec::new();
+    for s in spans.iter() {
+        let (a, b) = (wire_at[s.a], wire_at[s.b]);
+        let mut under: Vec<(f64, usize)> = hung
+            .iter()
+            .flatten()
+            .filter(|&&(_, h)| segment_distance(wire_at[h], a, b) <= 1.0 && h != s.a && h != s.b)
+            .map(|&(_, h)| (wire_at[h].sub(a).len(), h))
+            .collect();
+        if under.is_empty() || arms[s.a].mast == HANG || arms[s.b].mast == HANG {
+            split.push(*s);
+            continue;
+        }
+        under.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut from = (s.a, s.ia);
+        for &(_, h) in &under {
+            split.push(Span { a: from.0, ia: from.1, b: h, ib: 0 });
+            from = (h, 0);
+        }
+        split.push(Span { a: from.0, ia: from.1, b: s.b, ib: s.ib });
+    }
+    *spans = split;
+    for (k, list) in hung.iter_mut().enumerate() {
+        list.sort_unstable();
+        list.dedup_by_key(|h| h.1);
+        let pts = &lines[k];
+        let on_track = |p: V2| pts.windows(2).any(|w| segment_distance(p, flat(&w[0]), flat(&w[1])) <= 1.0);
+        let joined: std::collections::HashSet<usize> = spans.iter().flat_map(|s| [s.a, s.b]).collect();
+        for w in list.windows(2) {
+            let ((_, h1), (_, h2)) = (w[0], w[1]);
+            if !joined.contains(&h1) || !joined.contains(&h2) {
+                if wire_at[h1].sub(wire_at[h2]).len() <= SPAN_MAX + SPAN {
+                    spans.push(Span { a: h1, ia: 0, b: h2, ib: 0 });
+                }
+            }
+        }
+        // The ends: on to the nearest arm over the track, behind the first hang point and past the last.
+        for (end, sign) in [(list.first().copied(), -1.0), (list.last().copied(), 1.0)] {
+            let Some((i, h)) = end else { continue };
+            let dir = ahead(pts, i).scale(sign);
+            let joined = spans.iter().filter(|s| s.a == h || s.b == h).count();
+            if joined >= 2 || (list.len() == 1 && joined >= 1 && sign < 0.0) {
+                continue;
+            }
+            let best = (0..arms.len())
+                .filter(|&a| a != h && wire_at[a].sub(wire_at[h]).dot(dir) > 2.0)
+                .filter(|&a| wire_at[a].sub(wire_at[h]).len() <= SPAN_MAX + SPAN && on_track(wire_at[a]))
+                .min_by(|&x, &y| wire_at[x].sub(wire_at[h]).len().total_cmp(&wire_at[y].sub(wire_at[h]).len()));
+            if let Some(a) = best {
+                let ia = 0;
+                spans.push(if sign < 0.0 { Span { a, ia, b: h, ib: 0 } } else { Span { a: h, ia: 0, b: a, ib: ia } });
+            }
+        }
+    }
+    out
+}
+
+/// A headspan across track `k` at its point `q`: its two masts, outside the outermost tracks
+/// running alongside, and where it crosses each track (track, point, where). None where a mast
+/// finds no room.
+#[allow(clippy::type_complexity)]
+fn across(
+    lines: &[Vec<[f64; 3]>],
+    points: &HashMap<(i32, i32), Vec<(usize, usize)>>,
+    k: usize,
+    q: usize,
+    ahead: &dyn Fn(&[[f64; 3]], usize) -> V2,
+    taken: &std::collections::HashSet<(i32, i32)>,
+    free: &dyn Fn(usize, V2, V2, f64) -> bool,
+) -> Option<((V2, V2), Vec<(usize, usize, V2)>)> {
+    let flat = |p: &[f64; 3]| V2::new(p[0], p[2]);
+    let here = flat(&lines[k][q]);
+    let y = lines[k][q][1];
+    let dir = ahead(&lines[k], q);
+    let side = dir.right();
+    // Each track the line across meets, running alongside, level with this one: its nearest point.
+    let mut met: HashMap<usize, (f64, usize, f64)> = HashMap::new();
+    let mut u = -HEADSPAN_REACH;
+    while u <= HEADSPAN_REACH {
+        let p = here.add(side.scale(u));
+        let (cx, cz) = ((p.x / 8.0).floor() as i32, (p.z / 8.0).floor() as i32);
+        for c in (cx - 1..=cx + 1).flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z))) {
+            for &(j, i) in points.get(&c).into_iter().flatten() {
+                let at = &lines[j][i];
+                let d = flat(at).sub(p).len();
+                if d > 0.75 || (at[1] - y).abs() > 3.0 || ahead(&lines[j], i).dot(dir).abs() < 0.9 {
+                    continue;
+                }
+                let better = met.get(&j).is_none_or(|m| d < m.0);
+                if better {
+                    met.insert(j, (d, i, u));
+                }
+            }
+        }
+        u += 0.5;
+    }
+    if met.len() < 2 {
+        return None;
+    }
+    let (mut lo, mut hi) = ((f64::MAX, k), (f64::MIN, k));
+    for (&j, &(_, _, u)) in &met {
+        if u < lo.0 {
+            lo = (u, j);
+        }
+        if u > hi.0 {
+            hi = (u, j);
+        }
+    }
+    let (ma, mb) = (here.add(side.scale(lo.0 - HEADSPAN_MAST)), here.add(side.scale(hi.0 + HEADSPAN_MAST)));
+    for (m, (u, j)) in [(ma, lo), (mb, hi)] {
+        let column = (block(m.x), block(m.z));
+        let near_taken = (-1..=1).any(|dx| (-1..=1).any(|dz| taken.contains(&(column.0 + dx, column.1 + dz))));
+        if near_taken || !free(j, here.add(side.scale(u)), m, HEADSPAN_MAST) {
+            return None;
+        }
+    }
+    let mut crossings: Vec<(usize, usize, V2)> = met.iter().map(|(&j, &(_, i, u))| (j, i, here.add(side.scale(u)))).collect();
+    crossings.sort_by(|x, y| x.2.sub(ma).len().total_cmp(&y.2.sub(ma).len()));
+    Some(((ma, mb), crossings))
 }
 
 /// How far from a track's end the wire of a neighbouring track's cantilever may be taken, and
@@ -329,6 +579,8 @@ const TURNOUT_REACH: f64 = 18.0;
 const TURNOUT_SPAN: f64 = 64.0;
 /// Farthest beside a track's line, at its end, the cantilever its wire is taken from may lie.
 const TURNOUT_SIDE: f64 = 1.5;
+/// How near the track's own line a cantilever's wire must cross it to be the hook of its wire.
+const ON_TRACK: f64 = 0.75;
 
 /// The wires of tracks through turnouts and crossovers: between tracks close beside them they have
 /// no room for masts of their own at an end, or none at all. Their wire comes from the cantilever
@@ -355,30 +607,57 @@ fn turnouts(lines: &[Vec<[f64; 3]>], own: &[Vec<usize>], wire_at: &[V2], spans: 
             .map(|(_, a)| a)
     };
     let span = |a: usize, b: usize| Span { a, ia: 0, b, ib: 0 };
+    let flat = |q: &[f64; 3]| V2::new(q[0], q[2]);
+    // Best of all a cantilever whose wire crosses the track itself, near its end: in a turnout the branching track
+    // runs under the neighbour's cantilever before it joins that track, and its wire hangs from that hook, not from
+    // the one over the track it joins further on.
+    let crossing = |pts: &[[f64; 3]], p: V2, mine: &[usize]| {
+        let (cx, cz) = ((p.x / 16.0).floor() as i32, (p.z / 16.0).floor() as i32);
+        (cx - 1..=cx + 1)
+            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .filter_map(|c| cells.get(&c))
+            .flatten()
+            .filter(|a| !mine.contains(a))
+            .filter(|&&a| wire_at[a].sub(p).len() <= TURNOUT_REACH)
+            .filter(|&&a| {
+                pts.windows(2).any(|s| {
+                    let (u, v) = (flat(&s[0]), flat(&s[1]));
+                    let d = v.sub(u);
+                    let t = (wire_at[a].sub(u).dot(d) / d.dot(d).max(1e-9)).clamp(0.0, 1.0);
+                    wire_at[a].sub(u.add(d.scale(t))).len() <= ON_TRACK
+                })
+            })
+            .map(|&a| (wire_at[a].sub(p).len(), a))
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, a)| a)
+    };
     for (k, pts) in lines.iter().enumerate() {
         if pts.len() < 2 {
             continue;
         }
-        let flat = |q: &[f64; 3]| V2::new(q[0], q[2]);
-        let (start, end) = (flat(&pts[0]), flat(pts.last().unwrap()));
         let n = pts.len();
+        // The track's first and last stretch, as far as a turnout's cantilever may be.
+        let reach = (TURNOUT_REACH as usize + 2).min(n);
+        let (head, tail) = (&pts[..reach], &pts[n - reach..]);
+        let nearest = |p: V2, dir: V2, mine: &[usize], part: &[[f64; 3]]| crossing(part, p, mine).or_else(|| nearest(p, dir, mine));
+        let (start, end) = (flat(&pts[0]), flat(pts.last().unwrap()));
         let (start_dir, end_dir) = (flat(&pts[1.min(n - 1)]).sub(start).norm(), end.sub(flat(&pts[n.saturating_sub(2)])).norm());
         let mine = &own[k];
         match (mine.first(), mine.last()) {
             (Some(&first), Some(&last)) => {
                 if wire_at[first].sub(start).len() > 4.0 {
-                    if let Some(a) = nearest(start, start_dir, mine).filter(|&a| wire_at[a].sub(wire_at[first]).len() <= SPAN_MAX) {
+                    if let Some(a) = nearest(start, start_dir, mine, head).filter(|&a| wire_at[a].sub(wire_at[first]).len() <= SPAN_MAX) {
                         spans.push(span(a, first));
                     }
                 }
                 if wire_at[last].sub(end).len() > 4.0 {
-                    if let Some(b) = nearest(end, end_dir, mine).filter(|&b| wire_at[b].sub(wire_at[last]).len() <= SPAN_MAX) {
+                    if let Some(b) = nearest(end, end_dir, mine, tail).filter(|&b| wire_at[b].sub(wire_at[last]).len() <= SPAN_MAX) {
                         spans.push(span(last, b));
                     }
                 }
             }
             _ => {
-                let (Some(a), Some(b)) = (nearest(start, start_dir, mine), nearest(end, end_dir, mine)) else { continue };
+                let (Some(a), Some(b)) = (nearest(start, start_dir, mine, head), nearest(end, end_dir, mine, tail)) else { continue };
                 let (pa, pb) = (wire_at[a], wire_at[b]);
                 let chord = pb.sub(pa);
                 let len = chord.len();
@@ -530,6 +809,14 @@ impl Catenary {
         let spans: Vec<_> = self.spans.iter().map(|s| json!([s.a, s.b, s.ia, s.ib])).collect();
         let tensioners: Vec<_> = self.tensioners.iter().map(|t| json!([t.mast, t.toward, t.arm, t.index])).collect();
         let feeders: Vec<_> = self.feeders.iter().map(|&(a, b)| json!([a, b])).collect();
+        let headspans: Vec<_> = self
+            .headspans
+            .iter()
+            .map(|h| {
+                let hangs: Vec<_> = h.hangs.iter().map(|&(arm, at)| json!([arm, (at * 1000.0).round() / 1000.0])).collect();
+                json!([h.a, h.b, hangs])
+            })
+            .collect();
         let root = json!({
             "format": "cor-rail-catenary",
             "version": 2,
@@ -544,6 +831,10 @@ impl Catenary {
             "tensioners": tensioners,
             // Each feeder wire: from the top of the mast of arm, to that of arm.
             "feeders": feeders,
+            // Each headspan: its two masts' blocks at the contact wire's height, and its hang points:
+            // the arm (mast "headspan") standing for each, where it lies from the first mast to the
+            // second (0 to 1).
+            "headspans": headspans,
         });
         let file = std::io::BufWriter::new(std::fs::File::create(dir.join(FILE_NAME))?);
         serde_json::to_writer(file, &root).map_err(std::io::Error::other)

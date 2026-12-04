@@ -108,15 +108,20 @@ const ARCH_RING: &str = "minecraft:polished_andesite";
 const TUBE: &str ="minecraft:light_gray_concrete";
 const PORTAL_STONE: &str = "minecraft:smooth_sandstone";
 const WALKWAY: &str = "minecraft:smooth_stone";
+/// Slab track (Feste Fahrbahn): concrete under the sleepers and between the tracks, out this far
+/// beside the outer track's middle; the walkway beyond stays ballast.
+const SLAB_TRACK: &str = "minecraft:smooth_stone";
+const SLAB_OUT: f64 = 1.5;
 /// Length from which a tunnel is a concrete tube.
 const CONCRETE_TUNNEL: usize = 300;
 
-/// Clear height of a tunnel `off` from its middle, its bed `bed` either side: upright walls three
-/// blocks high, over them a round vault as wide as the bed (nine blocks high at its crown over
-/// two tracks).
+/// Clear height of a tunnel `off` from its middle, its bed `bed` either side: upright walls five
+/// blocks high, over them a round vault a little wider than the bed (eleven blocks high at its
+/// crown over two tracks, nine over one). Even over the walkway it leaves eight blocks: the masts
+/// of the overhead line stand there, their cantilevers seven blocks over the rail.
 fn vault(off: f64, bed: f64) -> i32 {
-    let radius = bed + 0.4;
-    3 + ((radius * radius - off * off).max(0.0).sqrt() + 0.5).floor() as i32
+    let radius = bed + 1.0;
+    5 + ((radius * radius - off * off).max(0.0).sqrt() + 0.5).floor() as i32
 }
 
 /// Noise barriers: how far beyond the bed they stand, their height
@@ -182,7 +187,7 @@ impl Design {
 
     /// How far from the middle the deck reaches, for a bed `bed` wide.
     fn width(self, bed: f64) -> f64 {
-        if self == Design::Tied { bed + TIED_OUT } else { bed }
+        if matches!(self, Design::Tied | Design::Truss) { bed + TIED_OUT } else { bed }
     }
 
     fn masonry(self) -> &'static str {
@@ -476,6 +481,7 @@ impl Works {
         more.sort_unstable();
         more.dedup();
         for (x, z, rail) in more {
+            self.ballasted.insert((x, z), rail);
             self.set(x, z, rail - 2, rail - 2, STONE);
             self.set(x, z, rail - 1, rail - 1, GRAVEL);
         }
@@ -542,8 +548,9 @@ pub fn ballast(w: &mut Works, pts: &[[f64; 3]]) {
 
 /// Everything a double-track line along `pts` (a block apart) with heights `prof` stands on.
 ///
-/// `barrier` says for each point whether the line has noise barriers there.
-pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f64) {
+/// `barrier` says for each point whether the line has noise barriers there, `slab` whether its
+/// tracks lie on a concrete slab track instead of ballast, as high-speed lines often do.
+pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f64, slab: bool) {
     let n = pts.len();
     let (edge, barrier_off) = (bed - EDGE_IN, bed + BARRIER_OUT);
     let tan = tangents(pts);
@@ -645,8 +652,18 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
         let (first, last, _) = runs[run_of[i]];
         match prof.kind[i] {
             Kind::Open => {
+                // A station's ballast, laid before the lines, stays as it is: the earthworks of a line leaving
+                // beside it, a little higher or lower, would build steps of stone and ballast between its tracks.
+                match w.ballasted.get(&(x, z)) {
+                    Some(&other) if other != rail => continue,
+                    Some(_) if off > bed + WALK => continue,
+                    _ => {}
+                }
                 if off <= bed + WALK {
                     w.bed(x, z, rail);
+                    if slab && off <= TRACK_SPACING / 2.0 + SLAB_OUT {
+                        w.set(x, z, rail - 1, rail - 1, SLAB_TRACK);
+                    }
                 } else if off <= bed + WALK + SHOULDER {
                     w.shoulder(x, z, rail);
                 } else {
@@ -692,7 +709,8 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                     w.set(x, z, rail + room, rail + room + ring, shell);
                     // The room last of all, so another tunnel's wall crossing it does not close it.
                     w.room(x, z, rail - 2, rail - 2, STONE);
-                    w.room(x, z, rail - 1, rail - 1, GRAVEL);
+                    let slabbed = slab && off <= TRACK_SPACING / 2.0 + SLAB_OUT;
+                    w.room(x, z, rail - 1, rail - 1, if slabbed { SLAB_TRACK } else { GRAVEL });
                     w.room(x, z, rail, rail + room - 1, AIR);
                     if off > bed - 1.0 {
                         // The escape walkway beside the tracks, level with a carriage's step.
@@ -741,7 +759,9 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             k += len;
         }
         let last = first + bridge.parts.len() - 1;
-        let tied = bridge.design == Design::Tied;
+        // Arches and trusses stand outside the railing, the masts and boards inside it, clear of their webs.
+        let tied = matches!(bridge.design, Design::Tied | Design::Truss);
+        let out = bridge.design.width(bed) - EDGE_IN;
         for side in [-edge, edge] {
             for (x, z, i) in beside(pts, &tan, first, last, side) {
                 if tied {
@@ -760,7 +780,6 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             }
         }
         if tied {
-            let out = bridge.design.width(bed) - EDGE_IN;
             for side in [-out, out] {
                 for (x, z, i) in beside(pts, &tan, first, last, side) {
                     if bridge.parts[i - first].is_some() {
@@ -774,8 +793,8 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
             let post = part.is_some_and(|(s, len)| s.min(len - 1 - s) % PANEL == 0);
             if bridge.design == Design::Truss && post {
                 let top = crown[k] + PANEL as i32;
-                for step in 0..=(4.0 * edge) as usize {
-                    let (x, z) = at(first + k, step as f64 / 2.0 - edge);
+                for step in 0..=(4.0 * out) as usize {
+                    let (x, z) = at(first + k, step as f64 / 2.0 - out);
                     w.set(x, z, top, top, STEEL);
                 }
             }

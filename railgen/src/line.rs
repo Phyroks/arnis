@@ -16,9 +16,13 @@ pub const LEAD: usize = 32;
 /// Height above the ground from which a line is carried on a bridge instead of an embankment.
 const BRIDGE_HEIGHT: f64 = 10.0;
 /// Depth below the ground from which a line runs in a tunnel instead of a cutting.
-const TUNNEL_DEPTH: f64 = 11.0;
+const TUNNEL_DEPTH: f64 = 13.0;
 /// Clear height a bridge keeps over water.
 const WATER_CLEARANCE: f64 = 7.0;
+/// Clear height over water at least this wide, in blocks along the line: a sea or a broad river,
+/// with boats on it.
+const SHIP_CLEARANCE: f64 = 14.0;
+const SHIP_WATER: usize = 100;
 /// Shortest bridge over dry ground; a shorter dip is filled.
 const MIN_BRIDGE: usize = 16;
 /// Shortest tunnel; a shorter ridge is cut through.
@@ -140,8 +144,26 @@ pub fn profile(s: &Survey, pts: &[V2], h0: f64, h1: f64, grade: f64, window: usi
         y[..LEAD].fill(h0);
         y[n - LEAD..].fill(h1);
     };
-    pin(&mut y);
     let step = pts[1].sub(pts[0]).len() * grade;
+    // Over a sea or a broad river the bridge keeps room for ships under it however the average
+    // runs: the line climbs to it as steeply as it may.
+    let mut a = 0;
+    while a < n {
+        let b = (a..n).find(|&i| !wet[i]).unwrap_or(n);
+        if b - a >= SHIP_WATER {
+            for i in a..b {
+                y[i] = y[i].max(ground[i] + SHIP_CLEARANCE);
+            }
+        }
+        a = b + 1;
+    }
+    for i in 1..n {
+        y[i] = y[i].max(y[i - 1] - step);
+    }
+    for i in (0..n - 1).rev() {
+        y[i] = y[i].max(y[i + 1] - step);
+    }
+    pin(&mut y);
     for i in 1..n - LEAD {
         y[i] = y[i].clamp(y[i - 1] - step, y[i - 1] + step);
     }

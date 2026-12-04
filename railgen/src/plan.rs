@@ -625,7 +625,8 @@ fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &
     let barrier: Vec<bool> = (0..pts.len())
         .map(|i| class.barriers && (prof.kind[i] == Kind::Bridge || towns.iter().any(|t| t.sub(pts[i]).len() < EARSHOT)))
         .collect();
-    works::line(w, pts, prof, &barrier, works::BED);
+    let fast = class.braking == FAST.braking && class.system == FAST.system && class.radius == FAST.radius;
+    works::line(w, pts, prof, &barrier, works::BED, fast);
     tracks(net, pts, prof, from, to, line_ref, class);
     note_line(summary, name, pts, prof);
 }
@@ -1062,7 +1063,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let line_ref = format!("{}", 3000 + k);
         match ends {
             BranchEnds::Single(from, to) => {
-                works::line(&mut w, pts, prof, &vec![false; pts.len()], works::BED_SINGLE);
+                works::line(&mut w, pts, prof, &vec![false; pts.len()], works::BED_SINGLE, false);
                 single_track(&mut net, pts, prof, *from, *to, &line_ref, branch_system(b), BRANCH.block);
                 note_line(&mut summary, format!("branch line {from_name} to {}", b.site.name), pts, prof);
             }
