@@ -873,6 +873,20 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     // a local line, or double track from a half of its own beside a terminus to a terminus of its
     // own; each junction takes one at most.
     let mut branches: Vec<Branch> = Vec::new();
+    // The ends of the lines next to their stations, which `occupy` leaves free for the next line
+    // to join: a branch may not cross them, or it runs over the station's throat.
+    let mut throats = std::collections::HashSet::new();
+    let line_legs = fast.iter().flat_map(|(legs, _)| legs.iter()).chain(lines.iter().flat_map(|(_, _, legs)| legs.iter()));
+    for (pts, _) in line_legs {
+        let ends = (4 * CELL as usize).min(pts.len() / 2);
+        for p in pts[..ends].iter().chain(&pts[pts.len() - ends..]).step_by(4) {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    throats.insert((cell(p.x) + dx, cell(p.z) + dz));
+                }
+            }
+        }
+    }
     spare.sort_by(|a, b| a.name.cmp(b.name));
     let junction_at = |j: Junction| match j {
         Junction::Through(l, i) => lines[l].1[i].at,
@@ -924,8 +938,13 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             let centre = |b: &[f64; 4]| V2::new((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
             let mut more: Vec<[f64; 4]> = boxes.iter().copied().filter(|b| centre(b).sub(site.at).len() > 1.0).collect();
             more.push(if double { station::footprint(at, out, true) } else { station::footprint_end(at, out) });
+            let start = from.0;
             let blocked = |x: f64, z: f64| {
-                !s.contains(x, z, 64.0) || taken.contains(&(cell(x), cell(z))) || more.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
+                let throat = throats.contains(&(cell(x), cell(z))) && V2::new(x, z).sub(start).len() > 2.0 * CELL as f64;
+                !s.contains(x, z, 64.0)
+                    || taken.contains(&(cell(x), cell(z)))
+                    || throat
+                    || more.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3])
             };
             let tried = course(s, from, to, if double { &LOCAL } else { &BRANCH }, &blocked);
             if let Err(e) = &tried {
