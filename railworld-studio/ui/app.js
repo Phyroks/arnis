@@ -100,6 +100,14 @@ async function order(event) {
   const button = $("#order button[type=submit]");
   button.disabled = true;
   try {
+    // A server builds with the same mods as this machine's folder: what it lacks goes over first.
+    if (target !== "local") {
+      button.textContent = "Mods werden übertragen …";
+      const synced = await invoke("sync_mods", { target });
+      if (synced.sent || synced.removed) {
+        $("#jobs-note").textContent = `${synced.sent} Mods übertragen, ${synced.removed} entfernt`;
+      }
+    }
     await invoke("api", { target, method: "POST", path: "/jobs", body: formParams() });
     $("#order input[name=name]").value = "";
     $("#order input[name=seed]").value = "";
@@ -108,6 +116,7 @@ async function order(event) {
     error.textContent = String(e);
     error.hidden = false;
   }
+  button.textContent = "Welt generieren";
   button.disabled = !reachable;
 }
 
@@ -165,6 +174,7 @@ const ERRORS = [
   [/^cancelled$/, "abgebrochen"],
   [/^the service stopped while the job ran$/, "Der Dienst wurde beendet, während der Auftrag lief."],
   [/found only (\d+) place\(s\) level and dry enough/, "Nur $1 Plätze eben und trocken genug für einen Bahnhof: größere Karte oder kleinerer Abstand."],
+  [/no mods in|mods folder/, "Auf dem Rechner fehlen die Mods: in den Einstellungen den Mods-Ordner angeben."],
   [/no way through the terrain/, "Zwischen zwei Bahnhöfen fand sich keine Trasse durch das Gelände: anderer Seed oder größere Karte."],
 ];
 
@@ -361,6 +371,88 @@ async function saveSettings(event) {
   await refresh();
 }
 
+// ---- adding a server -----------------------------------------------------------------------------------------
+
+const INSTALL_URL = "https://raw.githubusercontent.com/Phyroks/arnis/rail-network-generator/railworld/install.sh";
+const IMAGE = "ghcr.io/phyroks/railworld:latest";
+
+function newToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** The two commands, with the token the form holds. */
+function fillCommands() {
+  const token = $("#add-server-form [name=token]").value.trim() || "<token>";
+  $("#cmd-script").textContent = `curl -fsSL ${INSTALL_URL} | sudo sh -s -- --token ${token}`;
+  $("#cmd-docker").textContent =
+    `docker run -d --name railworld --restart unless-stopped -p 7878:7878 -e RAILWORLD_TOKEN=${token} -v railworld:/data ${IMAGE}`;
+}
+
+function openAddServer() {
+  const form = $("#add-server-form");
+  form.reset();
+  form.elements.token.value = newToken();
+  $("#probe-result").textContent = "";
+  $("#probe-result").className = "hint";
+  $("#add-server-error").hidden = true;
+  fillCommands();
+  $("#add-server").showModal();
+}
+
+async function probeServer() {
+  const form = $("#add-server-form");
+  const result = $("#probe-result");
+  result.className = "hint";
+  result.textContent = "prüfe …";
+  try {
+    const health = await invoke("probe", { url: form.elements.url.value.trim(), token: form.elements.token.value.trim() });
+    result.className = "hint ok";
+    result.textContent = `Erreichbar: Minecraft ${health.minecraft} mit NeoForge ${health.neoforge}.`;
+    return true;
+  } catch (e) {
+    result.textContent = `Nicht erreichbar: ${e}`;
+    return false;
+  }
+}
+
+async function addServer(event) {
+  event.preventDefault();
+  const form = $("#add-server-form");
+  const error = $("#add-server-error");
+  const remote = { name: form.elements.name.value.trim(), url: form.elements.url.value.trim(), token: form.elements.token.value.trim() };
+  error.hidden = true;
+  if (!remote.name || !remote.url) {
+    error.textContent = "Name und Adresse fehlen noch.";
+    error.hidden = false;
+    return;
+  }
+  if (remote.name === "local" || config.remotes.some((r) => r.name === remote.name)) {
+    error.textContent = "Diesen Namen gibt es schon.";
+    error.hidden = false;
+    return;
+  }
+  if (!(await probeServer()) && !confirmUnreachable()) return;
+  config = { ...config, remotes: [...config.remotes, remote] };
+  await invoke("config_set", { config });
+  $("#add-server").close();
+  if ($("#settings").open) $("#remotes").replaceChildren(...config.remotes.map(remoteRow));
+  target = remote.name;
+  fillTargets();
+  await refresh();
+}
+
+// Saving a server that does not answer yet is fine (it may still be installing); the form says so once.
+let warnedUnreachable = false;
+function confirmUnreachable() {
+  if (warnedUnreachable) return true;
+  warnedUnreachable = true;
+  const error = $("#add-server-error");
+  error.textContent = "Der Server antwortet noch nicht. Nochmal „Hinzufügen“ speichert ihn trotzdem.";
+  error.hidden = false;
+  return false;
+}
+
 // ---- start ---------------------------------------------------------------------------------------------------
 
 async function init() {
@@ -373,7 +465,30 @@ async function init() {
   $("#local-start").addEventListener("click", startLocal);
   $("#open-settings").addEventListener("click", openSettings);
   $("#save-settings").addEventListener("click", saveSettings);
-  $("#add-remote").addEventListener("click", () => $("#remotes").append(remoteRow()));
+  $("#add-remote").addEventListener("click", openAddServer);
+  $("#add-server-form [name=token]").addEventListener("input", fillCommands);
+  $("#new-token").addEventListener("click", () => { $("#add-server-form [name=token]").value = newToken(); fillCommands(); });
+  $("#probe").addEventListener("click", probeServer);
+  $("#add-server-save").addEventListener("click", addServer);
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.addEventListener("click", () => {
+      for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
+      for (const body of document.querySelectorAll(".tab-body")) body.hidden = body.dataset.tab !== tab.dataset.tab;
+    });
+  }
+  for (const button of document.querySelectorAll("[data-copy]")) {
+    button.addEventListener("click", async () => {
+      const text = $(`#${button.dataset.copy}`).textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Where the page may not write the clipboard, the command is selected for copying by hand.
+        getSelection().selectAllChildren($(`#${button.dataset.copy}`));
+      }
+      button.textContent = "Kopiert";
+      setTimeout(() => { button.textContent = "Kopieren"; }, 1500);
+    });
+  }
   for (const button of document.querySelectorAll("[data-pick]")) {
     button.addEventListener("click", async () => {
       const picked = await invoke("pick", { folder: button.dataset.folder === "1" });

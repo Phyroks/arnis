@@ -5,6 +5,7 @@
 
 mod datapack;
 mod job;
+mod mods;
 mod pack;
 mod server;
 mod service;
@@ -13,15 +14,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: railworld run   --root DIR --mods DIR --railgen PATH [--java PATH] [world options]
-       railworld serve --root DIR --mods DIR --railgen PATH [--java PATH] [--listen ADDR] [--parallel N] [--token T]
+const USAGE: &str = "usage: railworld run   --root DIR [--mods DIR] --railgen PATH [--java PATH] [world options]
+       railworld serve --root DIR [--mods DIR] --railgen PATH [--java PATH] [--listen ADDR] [--parallel N] [--token T]
        railworld status --root DIR [JOB]
 
 run generates one world and waits until it is done; serve takes jobs over HTTP (see service.rs) and runs
 --parallel of them at a time (default 1) on --listen (default 127.0.0.1:7878); with --token (or RAILWORLD_TOKEN)
 every request needs it; with --exit-with-stdin yes it cancels its jobs and ends when its input closes (as when the
 app that started it ends). Jobs live in ROOT/jobs/<id>, their status in job.json there.
-  --mods DIR       the mod jars for NeoForge 1.21.1 the server loads and the world is played with
+  --mods DIR       the mod jars for NeoForge 1.21.1 the server loads and the world is played with (default
+                   ROOT/mods, which the app fills over HTTP)
   --railgen PATH   the railgen program that plans the network
   --java PATH      Java 21 (default: java)
 world options:
@@ -129,7 +131,8 @@ fn env(root: &std::path::Path, opts: &mut HashMap<String, String>) -> Result<job
     Ok(job::Env {
         root: root.to_path_buf(),
         java: opts.remove("java").unwrap_or_else(|| "java".into()),
-        mods: PathBuf::from(opts.remove("mods").ok_or(format!("--mods is missing\n\n{USAGE}"))?),
+        // Without one, ROOT/mods: on a server the app sends its mods there.
+        mods: opts.remove("mods").map_or_else(|| root.join("mods"), PathBuf::from),
         railgen: PathBuf::from(opts.remove("railgen").ok_or(format!("--railgen is missing\n\n{USAGE}"))?),
     })
 }

@@ -12,6 +12,10 @@
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
 //! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
 //!
+//! GET    /mods                   the mod jars the servers load: name, size and hash of each
+//! PUT    /mods/{name}.jar        adds or replaces one (the jar as the body)
+//! DELETE /mods/{name}.jar        takes one away
+//!
 //! With a token every request needs `Authorization: Bearer <token>`.
 
 use crate::job::{self, Env, State, Status};
@@ -74,10 +78,19 @@ pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, ex
     let server = Server::http(address).map_err(|e| format!("{address}: {e}"))?;
     println!("railworld serves on http://{address}, {parallel} job(s) at a time, jobs in {}", env.root.join("jobs").display());
     for mut request in server.incoming_requests() {
-        // Parameters are small; anything larger is not a job.
-        let mut body = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
-        let reply = handle(&request, &body, &env, &queue, token.as_deref());
+        // Parameters are small; only a mod's jar, sent with the token, may be large.
+        let authorized = authorized(&request, token.as_deref());
+        let upload = authorized && *request.method() == Method::Put && request.url().starts_with("/mods/");
+        let limit = if upload { MOD_MAX } else { 64 * 1024 };
+        let mut body = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), limit + 1), &mut body);
+        let reply = if !authorized {
+            error(401, "a valid token is needed")
+        } else if body.len() as u64 > limit {
+            error(413, "too large")
+        } else {
+            handle(&request, &body, &env, &queue)
+        };
         let _ = match reply {
             Reply::Json(code, body) => request.respond(with_headers(Response::from_string(body.to_string()).with_status_code(code), "application/json")),
             Reply::File(path, kind) => match std::fs::File::open(&path) {
@@ -139,23 +152,40 @@ fn with_headers<R: std::io::Read>(response: Response<R>, kind: &str) -> Response
         .with_header(Header::from_bytes("Content-Type", kind).unwrap())
         .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
         .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Authorization, Content-Type").unwrap())
-        .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap())
+        .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS").unwrap())
 }
 
 fn error(code: u16, message: impl Into<String>) -> Reply {
     Reply::Json(code, json!({"error": message.into()}))
 }
 
-fn handle(request: &Request, body: &str, env: &Env, queue: &Queue, token: Option<&str>) -> Reply {
+/// The largest mod jar taken.
+const MOD_MAX: u64 = 128 << 20;
+
+/// Whether the request may be answered: it carries the token, or none is needed. A browser's preflight needs none.
+fn authorized(request: &Request, token: Option<&str>) -> bool {
+    let Some(token) = token else { return true };
+    if *request.method() == Method::Options {
+        return true;
+    }
+    let given = request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
+    given.as_deref() == Some(&format!("Bearer {token}"))
+}
+
+/// A jar's name as the mods folder takes it: a plain file name, nothing that reaches out of the folder.
+fn jar_name(name: &str) -> Option<&str> {
+    let ok = name.ends_with(".jar")
+        && !name.starts_with('.')
+        && name.len() <= 200
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+%".contains(c));
+    ok.then_some(name)
+}
+
+fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
     if *request.method() == Method::Options {
         return Reply::Empty;
     }
-    if let Some(token) = token {
-        let given = request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
-        if given.as_deref() != Some(&format!("Bearer {token}")) {
-            return error(401, "a valid token is needed");
-        }
-    }
+    let body = String::from_utf8_lossy(bytes);
     let path = request.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let jobs = env.root.join("jobs");
@@ -163,6 +193,27 @@ fn handle(request: &Request, body: &str, env: &Env, queue: &Queue, token: Option
     let valid = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == '-') && jobs.join(id).join("job.json").exists();
     match (request.method(), parts.as_slice()) {
         (Method::Get, ["health"]) => Reply::Json(200, json!({"ok": true, "minecraft": "1.21.1", "neoforge": crate::server::NEOFORGE})),
+        // The mods the servers load: the app keeps them in step with its own folder.
+        (Method::Get, ["mods"]) => Reply::Json(200, json!(crate::mods::list(&env.mods))),
+        (Method::Put, ["mods", name]) => match jar_name(name) {
+            Some(name) if !bytes.is_empty() => {
+                let _ = std::fs::create_dir_all(&env.mods);
+                // Written beside and moved over: a job copying the mods meanwhile gets the old jar or the new one.
+                let tmp = env.mods.join(format!(".{name}.part"));
+                match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, env.mods.join(name))) {
+                    Ok(()) => Reply::Json(200, json!(crate::mods::list(&env.mods))),
+                    Err(e) => error(500, e.to_string()),
+                }
+            }
+            _ => error(400, "a mod is a .jar with a plain name and content"),
+        },
+        (Method::Delete, ["mods", name]) => match jar_name(name) {
+            Some(name) => {
+                let _ = std::fs::remove_file(env.mods.join(name));
+                Reply::Json(200, json!(crate::mods::list(&env.mods)))
+            }
+            None => error(400, "no such mod"),
+        },
         (Method::Get, ["jobs"]) => {
             let list: Vec<serde_json::Value> = ids(&env.root)
                 .iter()

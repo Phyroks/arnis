@@ -215,6 +215,69 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
     Ok(Some(path.to_string_lossy().into()))
 }
 
+/// The same hash railworld gives its mods: FNV-1a over the bytes, a check of sameness.
+fn fnv1a(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Makes a server's mods the same as this machine's mods folder: sends what it lacks or has otherwise, takes away
+/// what it has beyond. Returns how many were sent, taken away and are there now.
+#[tauri::command]
+async fn sync_mods(app: State<'_, App>, target: String) -> Result<Value, String> {
+    let folder = app.config().local.mods;
+    if folder.is_empty() {
+        return Err("Im Einstellungsdialog fehlt noch der Mods-Ordner.".into());
+    }
+    let mut local: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in std::fs::read_dir(&folder).map_err(|e| format!("{folder}: {e}"))?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".jar") {
+            local.push((name, std::fs::read(entry.path()).map_err(|e| e.to_string())?));
+        }
+    }
+    if local.is_empty() {
+        return Err(format!("Im Mods-Ordner {folder} liegen keine Jars."));
+    }
+    let (url, token) = app.target(&target)?;
+    let there: Vec<Value> = request("GET", &format!("{url}/mods"), &token).call().map_err(failure)?.into_json().map_err(|e| e.to_string())?;
+    let hash_of = |name: &str| there.iter().find(|m| m["name"] == name).and_then(|m| m["hash"].as_str().map(str::to_string));
+    let mut sent = 0;
+    for (name, bytes) in &local {
+        if hash_of(name).as_deref() != Some(fnv1a(bytes).as_str()) {
+            request("PUT", &format!("{url}/mods/{name}"), &token)
+                .timeout(Duration::from_secs(600))
+                .send_bytes(bytes)
+                .map_err(|e| format!("{name}: {}", failure(e)))?;
+            sent += 1;
+        }
+    }
+    let mut removed = 0;
+    for m in &there {
+        let name = m["name"].as_str().unwrap_or_default();
+        if !local.iter().any(|(n, _)| n == name) {
+            request("DELETE", &format!("{url}/mods/{name}"), &token).call().map_err(failure)?;
+            removed += 1;
+        }
+    }
+    Ok(serde_json::json!({"sent": sent, "removed": removed, "total": local.len()}))
+}
+
+/// Whether a service answers at `url` with `token`: its health, or why not.
+#[tauri::command]
+async fn probe(url: String, token: String) -> Result<Value, String> {
+    let token = Some(token).filter(|t| !t.is_empty());
+    request("GET", &format!("{}/health", url.trim_end_matches('/')), &token)
+        .call()
+        .map_err(failure)?
+        .into_json()
+        .map_err(|e| e.to_string())
+}
+
 /// Lets the user pick a folder or a file for the settings.
 #[tauri::command]
 async fn pick(folder: bool) -> Option<String> {
@@ -231,7 +294,7 @@ fn main() {
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick])
+        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick, sync_mods, probe])
         .build(tauri::generate_context!())
         .expect("Railworld Studio could not start")
         .run(|handle, event| {

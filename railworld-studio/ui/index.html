@@ -133,6 +133,46 @@
     </form>
   </dialog>
 
+  <dialog id="add-server">
+    <form method="dialog" id="add-server-form">
+      <p class="kicker">Rechenleistung</p>
+      <h2>Server hinzufügen</h2>
+      <p class="hint">Auf einem Linux-Server mit Internet baut railworld die Welten. Einen der beiden Befehle dort
+        ausführen; er richtet den Dienst mit dem Token unten ein und zeigt am Ende die Adresse. Die Mods schickt die
+        App beim ersten Auftrag selbst.</p>
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="script">Install-Script</button>
+        <button type="button" class="tab" data-tab="docker">Docker</button>
+      </div>
+      <div class="tab-body" data-tab="script">
+        <p class="hint">Ubuntu, Debian, Fedora und Ähnliche mit systemd. Installiert Java 21 mit, läuft als Dienst
+          <code>railworld</code> und startet mit dem Server neu. Nochmals ausgeführt, aktualisiert er.</p>
+        <div class="command"><code id="cmd-script"></code><button type="button" class="ghost copy" data-copy="cmd-script">Kopieren</button></div>
+      </div>
+      <div class="tab-body" data-tab="docker" hidden>
+        <p class="hint">Überall, wo Docker läuft. Welten und Mods liegen im Volume <code>railworld</code>.</p>
+        <div class="command"><code id="cmd-docker"></code><button type="button" class="ghost copy" data-copy="cmd-docker">Kopieren</button></div>
+      </div>
+      <div class="dust" aria-hidden="true"></div>
+      <label>Name in der App
+        <input name="name" placeholder="z. B. Rechenserver" required>
+      </label>
+      <label>Adresse (zeigt der Befehl am Ende)
+        <input name="url" placeholder="http://203.0.113.5:7878" required>
+      </label>
+      <label>Token
+        <span class="pick"><input name="token" required><button type="button" id="new-token" class="ghost">Neu</button></span>
+      </label>
+      <p id="probe-result" class="hint"></p>
+      <p id="add-server-error" class="error" hidden></p>
+      <div class="actions">
+        <button value="cancel" class="ghost" formnovalidate>Abbrechen</button>
+        <button type="button" id="probe" class="ghost">Verbindung prüfen</button>
+        <button id="add-server-save" value="save" class="primary">Hinzufügen</button>
+      </div>
+    </form>
+  </dialog>
+
   <template id="job-template">
     <li class="job card">
       <div class="job-head">

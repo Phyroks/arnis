@@ -1,0 +1,97 @@
+name: railworld
+
+# Builds the world generator service (railworld) and its planner (railgen) for Linux servers, puts them into the
+# rolling release "railworld-latest" for the install script, and into the image ghcr.io/<owner>/railworld for Docker.
+# The mods are not part of either: the app sends them to the server.
+on:
+  push:
+    branches:
+      - rail-network-generator
+    paths:
+      - 'railworld/**'
+      - 'railgen/**'
+      - '.github/workflows/railworld.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            arch: x86_64
+            docker: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: aarch64
+            docker: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust for static Linux binaries
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq musl-tools
+          rustup target add ${{ matrix.target }}
+
+      - name: Build railworld and railgen
+        run: |
+          for crate in railworld railgen; do
+            cargo build --release --locked --manifest-path $crate/Cargo.toml --target ${{ matrix.target }}
+          done
+          mkdir -p dist/${{ matrix.docker }}
+          cp railworld/target/${{ matrix.target }}/release/railworld railgen/target/${{ matrix.target }}/release/railgen dist/${{ matrix.docker }}/
+          tar -czf railworld-linux-${{ matrix.arch }}.tar.gz -C dist/${{ matrix.docker }} railworld railgen
+          dist/${{ matrix.docker }}/railworld 2>&1 | head -1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: railworld-${{ matrix.arch }}
+          path: |
+            railworld-linux-${{ matrix.arch }}.tar.gz
+            dist/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Rolling release railworld-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete railworld-latest --cleanup-tag --yes || true
+          gh release create railworld-latest --prerelease --target "$GITHUB_SHA" \
+            --title "railworld (latest)" \
+            --notes "The world generator service for Railworld Studio, built from $GITHUB_SHA. Install on a Linux server with: curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/rail-network-generator/railworld/install.sh | sudo bash" \
+            artifacts/railworld-linux-*.tar.gz railworld/install.sh
+
+  docker:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Image for amd64 and arm64
+        run: |
+          mkdir -p railworld/docker/dist && cp -r artifacts/dist/* railworld/docker/dist/
+          chmod +x railworld/docker/dist/*/*
+          image=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/railworld
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx create --use
+          docker buildx build railworld/docker --platform linux/amd64,linux/arm64 \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            -t $image:latest -t $image:${GITHUB_SHA::7} --push
