@@ -406,8 +406,10 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue, token: Opti
                     let out = if *file == "modpack.mrpack" {
                         dir.join("out").join(format!("{}.mrpack", status.params.name))
                     } else {
-                        dir.join("out").join(format!("{}-server.zip", status.params.name))
+                        // In a folder by the zip's layout: one made before it had everything at the top is made anew.
+                        dir.join("out").join("server-2").join(format!("{}-server.zip", status.params.name))
                     };
+                    let _ = std::fs::create_dir_all(out.parent().unwrap());
                     // One pack at a time: two calls for the same one wait for the first.
                     let _packing = PACKING.lock().unwrap();
                     if !out.exists() {

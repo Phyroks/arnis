@@ -159,10 +159,19 @@ pub fn modpack(job: &Path, params: &Params, id: &str, out: &Path) -> Result<(), 
 /// configs and the world, all under one folder.
 pub fn server_zip(job: &Path, params: &Params, out: &Path) -> Result<(), String> {
     let server = job.join("server");
-    let root = format!("{}-server/", params.name);
+    // Everything at the top, as a server panel unpacks it into a server's folder (Pelican, Pterodactyl): their
+    // NeoForge start runs `java @unix_args.txt` right there, not run.sh. Unpacked by hand, a folder of its own.
+    let root = String::new();
     write_whole(out, |part| {
         let mut zip = Zip::create(part)?;
         zip.dir(&server.join("libraries"), &format!("{root}libraries/"))?;
+        // The start arguments NeoForge keeps among its libraries, beside run.sh too, for a panel's java @unix_args.txt.
+        let args = server.join("libraries/net/neoforged/neoforge").join(crate::server::NEOFORGE);
+        for file in ["unix_args.txt", "win_args.txt"] {
+            if let Ok(bytes) = std::fs::read(args.join(file)) {
+                zip.bytes(&format!("{root}{file}"), &bytes, false)?;
+            }
+        }
         for script in ["run.sh", "run.bat"] {
             if let Ok(bytes) = std::fs::read(server.join(script)) {
                 zip.bytes(&format!("{root}{script}"), &bytes, script == "run.sh")?;
@@ -188,7 +197,9 @@ pub fn server_zip(job: &Path, params: &Params, out: &Path) -> Result<(), String>
             "Railworld-Server für „{name}“ (Minecraft 1.21.1, NeoForge {neoforge})\n\n\
              1. Java 21 installieren.\n\
              2. In eula.txt eula=true setzen (Minecraft-EULA akzeptieren).\n\
-             3. Starten: ./run.sh (Linux, macOS) oder run.bat (Windows).\n\n\
+             3. Starten: ./run.sh (Linux, macOS) oder run.bat (Windows).\n\
+             In einem Server-Panel (Pelican, Pterodactyl) die Zip im Server-Ordner entpacken und mit dem NeoForge-Egg\n\
+             starten: es ruft java @unix_args.txt auf, die Datei liegt hier oben.\n\n\
              Speicher: user_jvm_args.txt (jetzt -Xmx{memory}G). Port 25565, in server.properties.\n\
              Spieler brauchen dieselben Mods: das Modrinth-Pack aus Railworld Studio, oder den Ordner mods/ von hier.\n",
             name = params.name,
