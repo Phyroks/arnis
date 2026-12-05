@@ -168,7 +168,8 @@ function duration(seconds) {
 
 function describe(p) {
   const km = ((2 * p.size) / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 });
-  return `${km} × ${km} km · ${p.stations} Bahnhöfe · ${p.spacing} m Abstand · ${p.branches} Nebenbahnen · Seed ${p.seed}`;
+  const fast = p.fast_stations ? ` · ${p.fast_stations} Halte an der Schnellfahrstrecke` : "";
+  return `${km} × ${km} km · ${p.stations} Bahnhöfe · ${p.spacing} m Abstand · ${p.branches} Nebenbahnen${fast} · Seed ${p.seed}`;
 }
 
 // What the service reports, in German where it says something known.

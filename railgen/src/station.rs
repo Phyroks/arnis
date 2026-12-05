@@ -17,8 +17,41 @@ const OUTER: f64 = HALF + 6.0 + 2.0 * GAP;
 /// Free blocks between a track's own block and a platform: one for the half of the track and
 /// of a train that reach past the track's block, one so that trains pass clear of the edge.
 const GAP: f64 = 2.0;
-/// Length of a platform, in blocks.
-pub const PLATFORM: f64 = 96.0;
+/// How long platforms are, in blocks: at the stations of local, branch and main lines, and at the high-speed line's
+/// own stations, where long trains stop. Set once before planning; the stations' throats grow with them.
+#[derive(Clone, Copy, Debug)]
+pub struct Lengths {
+    pub platform: f64,
+    pub fast_platform: f64,
+}
+
+impl Default for Lengths {
+    fn default() -> Self {
+        Lengths { platform: 96.0, fast_platform: 192.0 }
+    }
+}
+
+static LENGTHS: std::sync::OnceLock<Lengths> = std::sync::OnceLock::new();
+
+/// Sets the platforms' lengths for this run; only the first call counts.
+pub fn set_lengths(lengths: Lengths) {
+    let _ = LENGTHS.set(lengths);
+}
+
+fn lengths() -> Lengths {
+    LENGTHS.get().copied().unwrap_or_default()
+}
+
+/// Length of a platform at a local or main line's station, in blocks.
+pub fn platform() -> f64 {
+    lengths().platform
+}
+
+/// What platforms longer than the 96 blocks the stations were drawn for add to a distance along, rounded up to whole
+/// cells of the lattice lines are routed on, so ports stay on it.
+fn longer(extra: f64) -> f64 {
+    (extra.max(0.0) / 16.0).ceil() * 16.0
+}
 /// How far short of a platform's end, or of the buffers, the head of a train stops.
 const HEAD_CLEAR: f64 = 6.0;
 /// Length over which a track moves sideways to the next one.
@@ -58,6 +91,12 @@ impl Island {
     /// The platform between an inner and an outer track on the side `side` of a station's middle.
     fn between(side: f64, u: (f64, f64), roof: Option<(f64, f64)>) -> Self {
         let (lo, hi) = (HALF + GAP + 0.6, OUTER - GAP - 0.6);
+        Self { u, v: if side > 0.0 { (lo, hi) } else { (-hi, -lo) }, roof }
+    }
+
+    /// The platform beyond a track `track` from the middle, on the side `side`: as wide as one between tracks.
+    fn outside(side: f64, track: f64, u: (f64, f64), roof: Option<(f64, f64)>) -> Self {
+        let (lo, hi) = (track + GAP + 0.6, track + GAP + 0.6 + (OUTER - HALF - 2.0 * GAP - 1.2));
         Self { u, v: if side > 0.0 { (lo, hi) } else { (-hi, -lo) }, roof }
     }
 
@@ -190,7 +229,23 @@ fn rail(extra: &[(&'static str, &str)]) -> Tags {
 /// overtaking track branches off each to the right, and a platform lies between each pair.
 /// Returns the ports toward `-a` and toward `+a`.
 pub fn through(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, system: System) -> (Port, Port) {
-    let layout = Passing { half: PLATFORM / 2.0, outer: OUTER, port: THROUGH_PORT, platforms: true, system, ahead: false };
+    let layout = Passing { half: platform() / 2.0, outer: OUTER, port: through_port(), platforms: Platforms::Between, system, ahead: false };
+    passing(net, w, at, a, h, name, &layout)
+}
+
+/// From the middle of a station on the high-speed line to the far end of its switches: its platforms' half, the
+/// switches, and room for the entry signals.
+pub fn fast_station_half() -> f64 {
+    lengths().fast_platform / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + 36.0
+}
+
+/// A station on a high-speed line (as Montabaur or Limburg Süd) at lattice point `at`, the line running along `a`:
+/// the two line tracks run straight through the middle for the trains that do not stop, a platform track branches
+/// off each to the right, with a platform beyond it as long as the longest trains. Ks signals each announcing the
+/// next, as on the rest of the line. Its ports lie `port` from the middle.
+pub fn fast_station(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, port: f64) -> (Port, Port) {
+    let half = lengths().fast_platform / 2.0;
+    let layout = Passing { half, outer: HALF + TRACK_SPACING, port, platforms: Platforms::Outside, system: System::Ks, ahead: true };
     passing(net, w, at, a, h, name, &layout)
 }
 
@@ -205,7 +260,7 @@ pub const OVERTAKING_HALF: f64 = LOOP / 2.0 + 4.0 + SWITCH + ENTRY_INSIDE + 36.0
 /// running along `a`: beside each of its tracks a loop where a slow train waits for a fast one, no
 /// platforms, Ks signals each announcing the next. Its ports lie `port` from the middle.
 pub fn overtaking(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, port: f64) -> (Port, Port) {
-    let layout = Passing { half: LOOP / 2.0, outer: HALF + TRACK_SPACING, port, platforms: false, system: System::Ks, ahead: true };
+    let layout = Passing { half: LOOP / 2.0, outer: HALF + TRACK_SPACING, port, platforms: Platforms::None, system: System::Ks, ahead: true };
     passing(net, w, at, a, h, "", &layout)
 }
 
@@ -259,11 +314,20 @@ struct Passing {
     /// How far from the middle the side tracks lie.
     outer: f64,
     port: f64,
-    /// Platforms and stops between the tracks, or none.
-    platforms: bool,
+    platforms: Platforms,
     system: System,
     /// Whether its signals announce the next ones.
     ahead: bool,
+}
+
+/// Where a passing station's platforms lie.
+#[derive(Clone, Copy, PartialEq)]
+enum Platforms {
+    None,
+    /// Between each line track and its side track: trains stop on all four.
+    Between,
+    /// Beyond the side tracks: trains stop only there, the line tracks are for the ones passing.
+    Outside,
 }
 
 fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layout: &Passing) -> (Port, Port) {
@@ -306,19 +370,27 @@ fn passing(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, layo
         let (main_exit, siding_exit) = (format!("{exit}{}", refs[0]), format!("{exit}{}", refs[1]));
         net.signal(main, f.at(u(half + 2.0), side * HALF), false, Signal::new(system, main_role("exit"), &main_exit));
         net.signal(siding, f.at(u(half + 2.0), side * outer), false, Signal::new(system, main_role("exit"), &siding_exit));
-        if platforms {
-            // Where the head of the train stops (Ne 5): near the platform's far end, so the train stands along it.
+        // Where the head of the train stops (Ne 5): near the platform's far end, so the train stands along it.
+        if platforms == Platforms::Between {
             net.stop(main, f.at(u(half - HEAD_CLEAR), side * HALF), false, name, refs[0]);
+        }
+        if platforms != Platforms::None {
             net.stop(siding, f.at(u(half - HEAD_CLEAR), side * outer), false, name, refs[1]);
         }
     }
-    if platforms {
+    if platforms != Platforms::None {
         net.station(at, name);
     }
-    let wide = (-outer - APRON, outer + APRON);
     // Roofed along their middle, where the trains' doors are.
     let roof = Some((-half + 20.0, half - 20.0));
-    let islands = if platforms { vec![Island::between(1.0, (-half, half), roof), Island::between(-1.0, (-half, half), roof)] } else { vec![] };
+    let islands = match platforms {
+        Platforms::None => vec![],
+        Platforms::Between => vec![Island::between(1.0, (-half, half), roof), Island::between(-1.0, (-half, half), roof)],
+        Platforms::Outside => vec![Island::outside(1.0, outer, (-half, half), roof), Island::outside(-1.0, outer, (-half, half), roof)],
+    };
+    // The level ground reaches past the platforms beyond the side tracks.
+    let reach = islands.iter().map(|i| i.v.1.abs().max(i.v.0.abs())).fold(outer, f64::max);
+    let wide = (-reach - APRON, reach + APRON);
     f.ground(w, (-port, port), wide, wide, &islands);
     (back, front)
 }
@@ -332,24 +404,24 @@ const BAY: f64 = OUTER + 5.0 + 2.0 * GAP + 1.0;
 
 /// A bay platform at the through station `at` along `a` (the one `through` built), for a branch
 /// line leaving at its front (`end` +1) or back (-1) end: a track from a buffer in the station's
-/// middle out to the branch's port, `THROUGH_PORT` along and `BAY_PORT_SIDE` across, with a
+/// middle out to the branch's port, `through_port()` along and `BAY_PORT_SIDE` across, with a
 /// platform between it and the station's outer track, on the `side` of the station toward the
 /// branch (+1 right of `a`). Returns the node at the port.
 #[allow(clippy::too_many_arguments)]
 pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end: f64, side: f64, system: System) -> u64 {
     let f = Frame::new(at, a, h);
     let (u, v) = (|x: f64| end * x, |y: f64| side * y);
-    let half = PLATFORM / 2.0;
+    let half = platform() / 2.0;
     let (buffer, port) = (net.id(), net.id());
     let mut pieces = vec![f.straight(u(2.0), u(half + 4.0), v(BAY))];
     // A long bend out to the port, which lies clear of the corridor kept along the local line.
-    pieces.extend(f.sway(u(half + 4.0), v(BAY), u(THROUGH_PORT - 16.0), v(BAY_PORT_SIDE)));
-    pieces.push(f.straight(u(THROUGH_PORT - 16.0), u(THROUGH_PORT), v(BAY_PORT_SIDE)));
+    pieces.extend(f.sway(u(half + 4.0), v(BAY), u(through_port() - 16.0), v(BAY_PORT_SIDE)));
+    pieces.push(f.straight(u(through_port() - 16.0), u(through_port()), v(BAY_PORT_SIDE)));
     let platform = "5";
     let tracks = net.chain(rail(&[("service", "siding"), ("railway:track_ref", platform)]), pieces.clone(), buffer, port);
     let entry_name = format!("{}B", if end > 0.0 { "F" } else { "A" });
     net.signal(tracks[0], f.at(u(half + 2.0), v(BAY)), false, Signal::new(system, Role::Main("exit"), &format!("N{platform}")));
-    net.signal(tracks[3], f.at(u(THROUGH_PORT - ENTRY_INSIDE), v(BAY_PORT_SIDE)), true, Signal::new(system, Role::Main("entry"), &entry_name));
+    net.signal(tracks[3], f.at(u(through_port() - ENTRY_INSIDE), v(BAY_PORT_SIDE)), true, Signal::new(system, Role::Main("entry"), &entry_name));
     // Trains off the branch run toward the buffer.
     net.stop(tracks[0], f.at(u(2.0 + HEAD_CLEAR), v(BAY)), true, name, platform);
     // The platform between the outer track and the bay track, and level ground out to the port.
@@ -361,7 +433,7 @@ pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end:
         v: if side > 0.0 { (lo, hi) } else { (-hi, -lo) },
         roof: Some(turned(12.0, 36.0)),
     };
-    f.ground(w, (-THROUGH_PORT, THROUGH_PORT), wide, wide, &[island]);
+    f.ground(w, (-through_port(), through_port()), wide, wide, &[island]);
     for track in &pieces {
         crate::works::ballast(w, track);
     }
@@ -369,7 +441,9 @@ pub fn bay(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, end:
 }
 
 /// Distance from a branch terminus' buffers to its port.
-pub const END_PORT: f64 = 208.0;
+pub fn end_port() -> f64 {
+    208.0 + longer(platform() - 96.0)
+}
 /// The two platform tracks of a branch terminus, either side of its platform.
 const END_TRACK: f64 = 5.0;
 
@@ -379,11 +453,11 @@ const END_TRACK: f64 = 5.0;
 #[allow(clippy::too_many_arguments)]
 pub fn branch_end(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, system: System, first_ref: u32) -> u64 {
     let f = Frame::new(at, a, h);
-    let (stop, platform_end) = (2.0, 4.0 + PLATFORM);
+    let (stop, platform_end) = (2.0, 4.0 + platform());
     let fan = (platform_end + 4.0, platform_end + 4.0 + SWITCH);
     let (join, port) = (net.id(), net.id());
-    let line = net.track(rail(&[("usage", "branch")]), f.straight(fan.1, END_PORT, 0.0), join, port);
-    net.signal(line, f.at(END_PORT - ENTRY_INSIDE, 0.0), true, Signal::new(system, Role::Main("entry"), "A"));
+    let line = net.track(rail(&[("usage", "branch")]), f.straight(fan.1, end_port(), 0.0), join, port);
+    net.signal(line, f.at(end_port() - ENTRY_INSIDE, 0.0), true, Signal::new(system, Role::Main("entry"), "A"));
     for (k, v) in [(0, -END_TRACK), (1, END_TRACK)] {
         let refs = (first_ref + k).to_string();
         let mut pieces = vec![f.straight(stop, fan.0, v)];
@@ -398,13 +472,13 @@ pub fn branch_end(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &st
             crate::works::ballast(w, piece);
         }
     }
-    crate::works::ballast(w, &f.straight(fan.1, END_PORT, 0.0));
-    net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
+    crate::works::ballast(w, &f.straight(fan.1, end_port(), 0.0));
+    net.station(at.add(a.scale(stop + platform() / 2.0)), name);
     let wide = (-END_TRACK - APRON - 3.0, END_TRACK + APRON + 3.0);
     // One platform between the tracks, reaching back to the one across their ends.
     let across = END_TRACK - GAP - 0.6;
     let island = Island { u: (0.0, platform_end), v: (-across, across), roof: Some((20.0, 68.0)) };
-    f.ground(w, (-12.0, END_PORT), wide, wide, &[island, Island::head(END_TRACK + 3.0)]);
+    f.ground(w, (-12.0, end_port()), wide, wide, &[island, Island::head(END_TRACK + 3.0)]);
     port
 }
 
@@ -418,14 +492,14 @@ pub fn branch_end(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &st
 pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str, first_ref: u32, beside: f64) -> Port {
     let refs: Vec<String> = (0..4).map(|k| (first_ref + k).to_string()).collect();
     let f = Frame::new(at, a, h);
-    let (stop, platform_end) = (2.0, 4.0 + PLATFORM);
+    let (stop, platform_end) = (2.0, 4.0 + platform());
     // Along the way out: the outer tracks join the inner ones, then a crossover for departures
     // from the arriving side, then one for arrivals to the departing side.
     let fan = (platform_end + 4.0, platform_end + 4.0 + SWITCH);
     let leave = (fan.1 + 8.0, fan.1 + 8.0 + CROSSOVER);
     let arrive = (leave.1 + 8.0, leave.1 + 8.0 + CROSSOVER);
     let yard_join = arrive.1 + 12.0;
-    let port_at = TERMINUS_PORT;
+    let port_at = terminus_port();
     let port = Port { out_id: net.id(), in_id: net.id() };
     let (yard_v, yard2_v) = (OUTER + 8.0, OUTER + 16.0);
 
@@ -505,7 +579,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
     let entry = Signal { speed: Some(40), ..Signal::new(System::Ks, Role::Main("entry"), &entry_name) };
     net.signal(inn, f.at(port_at - ENTRY_INSIDE, -HALF), false, entry);
     if first_ref == 1 {
-        net.station(at.add(a.scale(stop + PLATFORM / 2.0)), name);
+        net.station(at.add(a.scale(stop + platform() / 2.0)), name);
     }
     let wide = (-OUTER - APRON, TERMINUS_WIDTH - OUTER - APRON);
     let level = (wide.0 + beside.min(0.0), wide.1 + beside.max(0.0));
@@ -520,7 +594,7 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
 /// The level ground a station takes up, as a box the lines of other stations keep out of:
 /// (min x, min z, max x, max z).
 pub fn footprint(at: V2, a: V2, terminus: bool) -> [f64; 4] {
-    let (u0, u1) = if terminus { (-40.0, TERMINUS_PORT - 1.0) } else { (1.0 - THROUGH_PORT, THROUGH_PORT - 1.0) };
+    let (u0, u1) = if terminus { (-40.0, terminus_port() - 1.0) } else { (1.0 - through_port(), through_port() - 1.0) };
     // A through station is wide enough for a bay platform's track out to its port.
     footprint_between(at, a, u0, u1, if terminus { 48.0 } else { BAY_PORT_SIDE + 8.0 })
 }
@@ -532,7 +606,7 @@ pub fn footprint_of(at: V2, a: V2, port: f64) -> [f64; 4] {
 
 /// The same for a branch terminus.
 pub fn footprint_end(at: V2, a: V2) -> [f64; 4] {
-    footprint_between(at, a, -40.0, END_PORT - 1.0, 48.0)
+    footprint_between(at, a, -40.0, end_port() - 1.0, 48.0)
 }
 
 fn footprint_between(at: V2, a: V2, u0: f64, u1: f64, across: f64) -> [f64; 4] {
@@ -550,15 +624,18 @@ fn footprint_between(at: V2, a: V2, u0: f64, u1: f64, across: f64) -> [f64; 4] {
 }
 
 /// Distance from a through station's middle to its ports, and from a terminus' buffers to its:
-/// multiples of the lattice lines are routed on.
-pub const THROUGH_PORT: f64 = 208.0;
-pub const TERMINUS_PORT: f64 = 336.0;
+/// multiples of the lattice lines are routed on. Drawn for platforms of 96 blocks; longer ones
+/// move the ports out as far.
+pub fn through_port() -> f64 {
+    208.0 + longer((platform() - 96.0) / 2.0)
+}
+pub fn terminus_port() -> f64 {
+    336.0 + longer(platform() - 96.0)
+}
 /// How far inside its port a station's entry signal stands.
 pub const ENTRY_INSIDE: f64 = 12.0;
-/// From an entry signal to the first switch behind it. On German lines a median 370 m (measured on
-/// OpenStreetMap, lines 5919 and 6340); the map is built at about a quarter of that.
-const ENTRY_TO_SWITCH: f64 = THROUGH_PORT - ENTRY_INSIDE - (PLATFORM / 2.0 + 4.0 + SWITCH);
-const _: () = assert!(ENTRY_TO_SWITCH >= 80.0 && ENTRY_TO_SWITCH <= 110.0);
+// From an entry signal to the first switch behind it: on German lines a median 370 m (measured on OpenStreetMap,
+// lines 5919 and 6340); the map is built at about a quarter of that, 96 blocks, whatever the platforms' length.
 /// Width of a terminus' level ground, and so the distance between two side by side: a multiple of
 /// the lattice lines are routed on, with room beside the stabling tracks.
 pub const TERMINUS_WIDTH: f64 = 64.0;

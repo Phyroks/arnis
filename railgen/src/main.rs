@@ -20,9 +20,14 @@ mod works;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: railgen <world folder> [--stations N] [--branches N] [--spacing BLOCKS]
-       railgen --demo <folder> [--stations N] [--branches N] [--spacing BLOCKS]
+const USAGE: &str = "usage: railgen <world folder> [options]
+       railgen --demo <folder> [options]
        railgen --catenary <world folder>
+
+options: --stations N --branches N --spacing BLOCKS
+         --fast-stations N     stations with platforms on the high-speed line (default 0)
+         --platform BLOCKS     platform length at local and main line stations (default 96)
+         --fast-platform BLOCKS  at the high-speed line's stations (default 192)
 
 Reads rail_survey.json from the world folder (written by /cor survey) and writes
 rail_works.json and create_rails.json into it. --demo plans on made-up hills instead
@@ -34,7 +39,8 @@ fn run() -> Result<(), String> {
     let mut dir = None;
     let mut demo = false;
     let mut wires_only = false;
-    let mut options = plan::Options { stations: 3, spacing: 900.0, branches: 0 };
+    let mut options = plan::Options { stations: 3, spacing: 900.0, branches: 0, fast_stations: 0 };
+    let mut lengths = station::Lengths::default();
     while let Some(arg) = args.next() {
         let mut number = |what: &str| -> Result<f64, String> {
             args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).ok_or(format!("{what} needs a number\n\n{USAGE}"))
@@ -45,6 +51,10 @@ fn run() -> Result<(), String> {
             "--stations" => options.stations = number("--stations")? as usize,
             "--spacing" => options.spacing = number("--spacing")?,
             "--branches" => options.branches = number("--branches")? as usize,
+            "--fast-stations" => options.fast_stations = number("--fast-stations")? as usize,
+            // Shorter platforms than the stations' throats were drawn for would leave them out of shape.
+            "--platform" => lengths.platform = number("--platform")?.clamp(48.0, 512.0),
+            "--fast-platform" => lengths.fast_platform = number("--fast-platform")?.clamp(96.0, 768.0),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -54,6 +64,7 @@ fn run() -> Result<(), String> {
         }
     }
     let dir = dir.ok_or(USAGE)?;
+    station::set_lengths(lengths);
     if wires_only {
         let net = net::Net::load(&dir)?;
         // Without the works' plan: the masts know nothing of platforms and bridges.

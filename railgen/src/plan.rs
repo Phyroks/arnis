@@ -44,7 +44,13 @@ pub struct Options {
     /// Places beyond the stations of the main network that get a branch line each, ending there:
     /// the main network is the same with them or without.
     pub branches: usize,
+    /// Stations with platforms on the high-speed line between its termini (as Montabaur or Limburg Süd), in place
+    /// of some of its overtaking stations.
+    pub fast_stations: usize,
 }
+
+/// Names of the high-speed line's own stations, which stand away from the towns of the other lines.
+const FAST_NAMES: [&str; 8] = ["Hohenau Süd", "Kammerforst", "Rabenhain", "Sonnenfeld", "Weidenthal", "Fichtenberg", "Auental", "Steinfurt"];
 
 pub struct Summary {
     pub stations: Vec<(String, i32, i32, i32)>,
@@ -436,6 +442,8 @@ struct Stop {
 enum StopKind {
     Overtaking,
     Crossover,
+    /// A station with platforms, which trains may stop at or pass.
+    Station,
 }
 
 impl StopKind {
@@ -443,6 +451,16 @@ impl StopKind {
         match self {
             StopKind::Overtaking => "Überholbahnhof",
             StopKind::Crossover => "Überleitstelle",
+            StopKind::Station => "Bahnhof",
+        }
+    }
+
+    /// From its middle to the far end of its switches.
+    fn half(self) -> f64 {
+        match self {
+            StopKind::Overtaking => station::OVERTAKING_HALF,
+            StopKind::Crossover => station::CROSSOVER_HALF,
+            StopKind::Station => station::fast_station_half(),
         }
     }
 }
@@ -455,7 +473,14 @@ const STOP_EVERY: f64 = 1600.0;
 /// The line is routed once; each station takes one of its straights near where it is due, long
 /// enough for the station and for the curves either side, on dry ground near the line's height
 /// there. The legs between are the routed line cut at the stations, so the line keeps its course.
-fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec<String>) -> Result<(Vec<(Vec<V2>, Profile)>, Vec<Stop>), String> {
+fn fast_line(
+    s: &Survey,
+    from: End,
+    to: End,
+    boxes: &[[f64; 4]],
+    fast_stations: usize,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<(Vec<V2>, Profile)>, Vec<Stop>), String> {
     let blocked = |x: f64, z: f64| !s.contains(x, z, 64.0) || boxes.iter().any(|b| x > b[0] && z > b[1] && x < b[2] && z < b[3]);
     let path = path_of(s, from, to, &FAST, &blocked)?;
     let whole = shape(s, &path, from.2, to.2, &FAST)?;
@@ -476,18 +501,32 @@ fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec
         }
     }
     let count = (length / STOP_EVERY).floor() as usize;
+    // Which of the places along the line get a station with platforms: spread evenly over them. More than there
+    // are places makes every place one.
+    let wanted = fast_stations.min(count);
+    let stations: std::collections::HashSet<usize> =
+        (1..=wanted).map(|i| ((i as f64 * (count + 1) as f64 / (wanted + 1) as f64).round() as usize).clamp(1, count)).collect();
+    if fast_stations > count {
+        notes.push(format!("the high-speed line has room for {count} station(s) on the way, not {fast_stations}"));
+    }
     let mut stops: Vec<(Stop, usize, usize)> = Vec::new();
+    // Stations wanted but not yet placed: one that finds no room where it is due is tried at the next places.
+    let mut owed = 0;
     for j in 1..=count {
         let target = length * j as f64 / (count + 1) as f64;
         let reach = length / (2 * (count + 1)) as f64;
         let after = stops.last().map_or(0, |(_, _, front)| *front);
         let mut placed = None;
         let mut why = "no straight long enough";
-        for kind in [if j % 2 == 1 { StopKind::Overtaking } else { StopKind::Crossover }, StopKind::Crossover] {
-            let half = match kind {
-                StopKind::Overtaking => station::OVERTAKING_HALF,
-                StopKind::Crossover => station::CROSSOVER_HALF,
-            };
+        owed += usize::from(stations.contains(&j));
+        // A station where one is owed; where none finds room, what the line has otherwise.
+        let kinds = if owed > 0 {
+            vec![StopKind::Station, StopKind::Overtaking, StopKind::Crossover]
+        } else {
+            vec![if j % 2 == 1 { StopKind::Overtaking } else { StopKind::Crossover }, StopKind::Crossover]
+        };
+        for kind in kinds {
+            let half = kind.half();
             let mut near: Vec<&(usize, usize)> = straights
                 .iter()
                 .filter(|(a, b)| *a >= after && ((along[*a] + along[*b]) / 2.0 - target).abs() <= reach)
@@ -516,9 +555,17 @@ fn fast_line(s: &Survey, from: End, to: End, boxes: &[[f64; 4]], notes: &mut Vec
             }
         }
         match placed {
-            Some(found) => stops.push(found),
+            Some(found) => {
+                if found.0.kind == StopKind::Station {
+                    owed -= 1;
+                }
+                stops.push(found);
+            }
             None => notes.push(format!("no station on the high-speed line near {:.0} blocks along: {why}", target)),
         }
+    }
+    if owed > 0 {
+        notes.push(format!("{owed} of the high-speed line's stations found no straight long and level enough"));
     }
     // The legs: the path cut at the stations, each with its heights. A station whose leg has no
     // heights that fit (too steep to reach it) is left out.
@@ -597,7 +644,7 @@ const STOP_CUT: f64 = 20.0;
 
 /// Where a line leaves a through station toward the far terminus.
 fn front_of(site: &Site) -> End {
-    (site.at.add(site.along.scale(station::THROUGH_PORT)), site.along, site.h)
+    (site.at.add(site.along.scale(station::through_port())), site.along, site.h)
 }
 
 fn cell(v: f64) -> i32 {
@@ -682,7 +729,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         .map(|(i, way)| {
             let site = turned(s, found[i].clone(), way);
             let out = facing(site.along, way);
-            (snap(site.at.sub(out.scale(station::TERMINUS_PORT / 2.0))), out, site.h, site)
+            (snap(site.at.sub(out.scale(station::terminus_port() / 2.0))), out, site.h, site)
         });
     let chord = termini[1].0.sub(termini[0].0);
     let middle: Vec<Site> = found[1..last].iter().map(|site| turned(s, site.clone(), chord)).collect();
@@ -696,7 +743,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     let side = if 2 * on_right > middle.len() { -1.0 } else { 1.0 };
     let beside = [side * station::TERMINUS_WIDTH, -side * station::TERMINUS_WIDTH];
     let half_at = |k: usize, n: f64| termini[k].0.add(termini[k].1.right().scale(n * beside[k]));
-    let port_of = |k: usize, n: f64| -> End { (half_at(k, n).add(termini[k].1.scale(station::TERMINUS_PORT)), termini[k].1, termini[k].2) };
+    let port_of = |k: usize, n: f64| -> End { (half_at(k, n).add(termini[k].1.scale(station::terminus_port())), termini[k].1, termini[k].2) };
     let mut boxes: Vec<[f64; 4]> = (0..2)
         .flat_map(|k| (0..3).map(move |n| (k, n as f64)))
         .map(|(k, n)| station::footprint(half_at(k, n), termini[k].1, true))
@@ -707,7 +754,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     boxes.extend(middle.iter().map(|site| station::footprint(site.at, site.along, false)));
 
     // The high-speed line first: it takes the straightest way, the local lines keep clear of it.
-    let fast = fast_line(s, port_of(0, 1.0), port_of(1, 1.0), &boxes, &mut summary.notes);
+    let fast = fast_line(s, port_of(0, 1.0), port_of(1, 1.0), &boxes, o.fast_stations, &mut summary.notes);
     if let Err(e) = &fast {
         summary.notes.push(format!("no high-speed line: {e}"));
     }
@@ -819,7 +866,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             let best = options
                 .into_iter()
                 .filter_map(|o| {
-                    let back = (o.at.sub(o.along.scale(station::THROUGH_PORT)), o.along.scale(-1.0), o.h);
+                    let back = (o.at.sub(o.along.scale(station::through_port())), o.along.scale(-1.0), o.h);
                     let found = leg(from, back, &line_taken).ok()?;
                     let on = front_of(&o).0.sub(next_of[i]).len();
                     Some((found.0.len() as f64 + on, o, found))
@@ -913,12 +960,12 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
                     let out_of = j.along.scale(end);
                     // On the side of the station the branch goes to, so it need not cross the line.
                     let side = if site.at.sub(j.at).dot(j.along.right()) >= 0.0 { 1.0 } else { -1.0 };
-                    let port = j.at.add(out_of.scale(station::THROUGH_PORT)).add(j.along.right().scale(side * station::BAY_PORT_SIDE));
+                    let port = j.at.add(out_of.scale(station::through_port())).add(j.along.right().scale(side * station::BAY_PORT_SIDE));
                     (j.name.to_string(), end, side, (port, out_of, j.h))
                 }
                 Junction::Terminus(k, n) => {
                     let (_, out, h, _) = termini[k];
-                    (hbf(k), 1.0, 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::TERMINUS_PORT)), out, h))
+                    (hbf(k), 1.0, 1.0, (half_at(k, BRANCH_HALVES[n]).add(out.scale(station::terminus_port())), out, h))
                 }
             };
             if branches.iter().any(|b| b.junction == junction && b.end == end) {
@@ -931,7 +978,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             let out = facing(site.along, from.0.sub(site.at));
             // A double-track branch ends at a terminus like the main ones, a single track at a
             // small one.
-            let port = if double { station::TERMINUS_PORT } else { station::END_PORT };
+            let port = if double { station::terminus_port() } else { station::end_port() };
             let at = snap(site.at.sub(out.scale(port / 2.0)));
             let to = (at.add(out.scale(port)), out, site.h);
             // Without the room kept for it as a through station: it is a branch terminus now.
@@ -981,18 +1028,26 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         summary.stations.push((name, site.at.x as i32, site.h, site.at.z as i32));
     }
     let fast_from = net.tracks.len();
-    let fast_stops: Vec<(Port, Port, &'static str)> = match &fast {
+    let mut fast_named = 0;
+    let fast_stops: Vec<(Port, Port, String)> = match &fast {
         Ok((_, stops)) => stops
             .iter()
             .map(|o| {
                 // The high-speed line's stations lie on slab track like the line.
                 w.slab = true;
+                let mut name = o.kind.name().to_string();
                 let (back, front) = match o.kind {
                     StopKind::Overtaking => station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port),
                     StopKind::Crossover => station::crossover(&mut net, &mut w, o.at, o.dir, o.h, o.port),
+                    StopKind::Station => {
+                        name = FAST_NAMES[fast_named % FAST_NAMES.len()].to_string();
+                        fast_named += 1;
+                        summary.stations.push((name.clone(), o.at.x as i32, o.h, o.at.z as i32));
+                        station::fast_station(&mut net, &mut w, o.at, o.dir, o.h, &name, o.port)
+                    }
                 };
                 w.slab = false;
-                (back, front, o.kind.name())
+                (back, front, name)
             })
             .collect(),
         Err(_) => Vec::new(),
@@ -1203,7 +1258,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn demo() -> (Net, Works, Summary) {
-        plan(&Survey::synthetic(4096, 8), &Options { stations: 3, spacing: 900.0, branches: 0 }).expect("a network")
+        plan(&Survey::synthetic(4096, 8), &Options { stations: 3, spacing: 900.0, branches: 0, fast_stations: 0 }).expect("a network")
     }
 
     #[test]

@@ -26,6 +26,22 @@ pub struct Params {
     /// straight on.
     #[serde(default)]
     pub review: bool,
+    /// Stations with platforms on the high-speed line between its termini.
+    #[serde(default)]
+    pub fast_stations: u32,
+    /// Platform length at local and main line stations, and at the high-speed line's own, in blocks.
+    #[serde(default = "default_platform")]
+    pub platform: u32,
+    #[serde(default = "default_fast_platform")]
+    pub fast_platform: u32,
+}
+
+fn default_platform() -> u32 {
+    96
+}
+
+fn default_fast_platform() -> u32 {
+    192
 }
 
 impl Params {
@@ -59,6 +75,9 @@ impl Params {
             branches: number("branches", 8, 0, 100)? as u32,
             memory_gb: number("memory_gb", 16, 2, 512)? as u32,
             review: v.get("review").map_or(Ok(true), |r| r.as_bool().or_else(|| r.as_str().map(|s| s == "yes" || s == "true")).ok_or("review is yes or no"))?,
+            fast_stations: number("fast_stations", 0, 0, 8)? as u32,
+            platform: number("platform", 96, 48, 512)? as u32,
+            fast_platform: number("fast_platform", 192, 96, 768)? as u32,
         })
     }
 }
@@ -327,6 +346,10 @@ impl Job {
         self.begin("plan");
         let mut railgen = std::process::Command::new(&env.railgen);
         railgen.arg(world).args(["--stations", &p.stations.to_string(), "--spacing", &p.spacing.to_string()]);
+        railgen.args(["--platform", &p.platform.to_string(), "--fast-platform", &p.fast_platform.to_string()]);
+        if p.fast_stations > 0 {
+            railgen.args(["--fast-stations", &p.fast_stations.to_string()]);
+        }
         // railgen takes only a positive number of branch lines; none is its default.
         if p.branches > 0 {
             railgen.args(["--branches", &p.branches.to_string()]);

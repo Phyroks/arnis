@@ -34,7 +34,10 @@ world options:
   --stations N     stations of the main network (default 20)
   --spacing BLOCKS least distance between stations (default 1400)
   --branches N     branch lines beyond the main network (default 8)
-  --memory GB      the server's memory (default 16)";
+  --memory GB      the server's memory (default 16)
+  --fast-stations N    stations with platforms on the high-speed line (default 0)
+  --platform BLOCKS    platform length at local and main line stations (default 96)
+  --fast-platform BLOCKS  at the high-speed line's stations (default 192)";
 
 fn main() -> ExitCode {
     match run() {
@@ -74,6 +77,9 @@ fn run() -> Result<(), String> {
                 ("spacing", "spacing"),
                 ("branches", "branches"),
                 ("memory", "memory_gb"),
+                ("fast-stations", "fast_stations"),
+                ("platform", "platform"),
+                ("fast-platform", "fast_platform"),
             ] {
                 if let Some(v) = opts.remove(flag) {
                     params.insert(key.into(), serde_json::Value::String(v));

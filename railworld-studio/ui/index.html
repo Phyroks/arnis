@@ -61,6 +61,17 @@
         <label class="range">Nebenbahnen <output data-for="branches"></output>
           <input type="range" name="branches" min="0" max="30" value="8">
         </label>
+        <label class="range">Halte an der Schnellfahrstrecke <output data-for="fast_stations"></output>
+          <input type="range" name="fast_stations" min="0" max="6" value="0">
+        </label>
+        <label class="range">Bahnsteige Regionalverkehr <output data-for="platform" data-unit=" m"></output>
+          <input type="range" name="platform" min="64" max="256" step="16" value="96">
+        </label>
+        <label class="range">Bahnsteige Schnellfahrstrecke <output data-for="fast_platform" data-unit=" m"></output>
+          <input type="range" name="fast_platform" min="128" max="512" step="32" value="192">
+        </label>
+        <p class="hint">Halte wie Montabaur oder Limburg Süd: die Hauptgleise in der Mitte für durchfahrende Züge,
+          außen Bahnsteiggleise. Ein Wagen ist etwa 25 m lang, ein langer ICE etwa 400 m.</p>
         <details>
           <summary>Mehr</summary>
           <label>Vermessungsraster
