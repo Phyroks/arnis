@@ -233,9 +233,22 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
     // Into a file beside it first: a download broken off leaves no half file under the name asked for, which a
     // launcher would take for the pack and refuse.
     let part = path.with_extension(format!("{}.part", path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
+    let key = format!("{target}/{id}/{file}");
     let result = (|| {
+        use std::io::{Read, Write};
         let mut out = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        let got = std::io::copy(&mut response.into_reader(), &mut out).map_err(|e| format!("Download abgebrochen: {e}"))?;
+        let mut reader = response.into_reader();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut got: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("Download abgebrochen nach {} MB: {e}", got >> 20))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", part.display()))?;
+            got += n as u64;
+            DOWNLOADS.lock().unwrap().insert(key.clone(), (got, expected));
+        }
         out.sync_all().map_err(|e| e.to_string())?;
         if expected.is_some_and(|n| n != got) {
             return Err(format!("Download unvollständig: {got} von {} Bytes", expected.unwrap()));
@@ -245,11 +258,22 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
         }
         std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))
     })();
+    DOWNLOADS.lock().unwrap().remove(&key);
     if let Err(e) = result {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
     Ok(Some(path.to_string_lossy().into()))
+}
+
+/// Downloads under way, by target/job/file: bytes so far and the whole, where the server told it.
+static DOWNLOADS: Mutex<std::collections::BTreeMap<String, (u64, Option<u64>)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// How far the downloads under way are, for the app to show while they run.
+#[tauri::command]
+fn downloads() -> Value {
+    let map = DOWNLOADS.lock().unwrap();
+    serde_json::to_value(&*map).unwrap_or(Value::Null)
 }
 
 /// Whether a downloaded zip is whole: its end record (the last 22 bytes and up to 64 KB of comment) is there. A
@@ -410,7 +434,7 @@ fn main() {
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick, sync_mods, probe, about, latest_release, open_url])
+        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, downloads, pick, sync_mods, probe, about, latest_release, open_url])
         .build(tauri::generate_context!())
         .expect("Railworld Studio could not start")
         .run(|handle, event| {

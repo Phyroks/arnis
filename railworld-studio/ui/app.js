@@ -165,6 +165,53 @@ async function openMap(key, id) {
 
 // ---- jobs ----------------------------------------------------------------------------------------------------
 
+/** What the job cards' downloads are called. */
+const LABELS = { "world.zip": "Welt", "mods.zip": "Mods", "modpack.mrpack": "Modrinth-Pack", "server.zip": "Server-Zip" };
+
+/**
+ * Downloads started from a card, by target/job/file: what to show under it. Kept here, not in the card, which is
+ * drawn anew every few seconds.
+ */
+const fetches = new Map();
+
+/** Shows every download under its job's card, with how far it is while it runs. */
+async function showFetches() {
+  let progress = {};
+  try {
+    progress = (await invoke("downloads")) || {};
+  } catch {
+    // An app without the command shows the text alone.
+  }
+  for (const [key, f] of fetches) {
+    if (f.until && Date.now() > f.until) fetches.delete(key);
+  }
+  for (const card of document.querySelectorAll(".job[data-id]")) {
+    let line = card.querySelector(".job-fetch");
+    const mine = [...fetches].filter(([key, f]) => key.startsWith(`${target}/`) && f.job === card.dataset.id);
+    if (!mine.length) {
+      line?.remove();
+      continue;
+    }
+    if (!line) {
+      line = document.createElement("div");
+      line.className = "job-fetch";
+      card.querySelector(".job-detail").after(line);
+    }
+    line.replaceChildren(
+      ...mine.map(([key, f]) => {
+        const p = progress[key];
+        const row = document.createElement("div");
+        row.className = f.failed ? "failed" : "";
+        const mb = (n) => Math.round(n / 1048576).toLocaleString("de-DE");
+        const text = p && !f.until ? `lädt: ${mb(p[0])}${p[1] ? ` von ${mb(p[1])}` : ""} MB` : f.text;
+        row.textContent = `${f.label} ${text}`;
+        return row;
+      }),
+    );
+  }
+}
+setInterval(() => fetches.size && showFetches(), 1000);
+
 function duration(seconds) {
   if (seconds < 60) return `${seconds} s`;
   const m = Math.floor(seconds / 60);
@@ -368,8 +415,18 @@ function renderJob(job) {
   if (maps.has(key)) node.insertBefore(maps.get(key).wrap, node.querySelector(".review-bar"));
   if (job.state === "done") {
     const save = async (file, name) => {
-      const where = await invoke("download", { target, id: job.id, file, name });
-      if (where) node.querySelector(".job-detail").textContent = `Gespeichert: ${where}`;
+      const key = `${target}/${job.id}/${file}`;
+      const label = LABELS[file] || file;
+      fetches.set(key, { job: job.id, label, text: "wird vorbereitet …" });
+      showFetches();
+      try {
+        const where = await invoke("download", { target, id: job.id, file, name });
+        if (where) fetches.set(key, { job: job.id, label, text: `gespeichert unter ${where}`, until: Date.now() + 120000 });
+        else fetches.delete(key);
+      } catch (e) {
+        fetches.set(key, { job: job.id, label, text: String(e), failed: true, until: Date.now() + 300000 });
+      }
+      showFetches();
     };
     action("Welt speichern", () => save("world.zip", `${job.params.name}.zip`), "ok");
     action("Mods speichern", () => save("mods.zip", `${job.params.name}-mods.zip`));
@@ -426,6 +483,7 @@ async function refresh() {
     const jobs = await invoke("api", { target, method: "GET", path: "/jobs", body: null });
     if (asked !== target) return;
     list.replaceChildren(...jobs.map(renderJob));
+    if (fetches.size) showFetches();
     $("#jobs-empty").hidden = jobs.length > 0;
     const running = jobs.filter((j) => j.state === "running").length;
     const waiting = jobs.filter((j) => j.state === "waiting").length;

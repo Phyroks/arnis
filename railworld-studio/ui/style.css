@@ -235,6 +235,8 @@ form button.primary { width: 100%; padding: 13px; font-size: 15px; }
 
 .job-detail { margin: 8px 0 0; }
 .job-error:empty, .job-detail:empty { display: none; }
+.job-fetch { margin: 6px 0 0; color: var(--lamp); font-variant-numeric: tabular-nums; word-break: break-all; }
+.job-fetch .failed { color: #ff7b7f; }
 .job-actions { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
 .job-actions:empty { display: none; }
 
