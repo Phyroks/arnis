@@ -329,8 +329,42 @@ function renderJob(job) {
   return node;
 }
 
+/** Skeletons of job cards while a computer is asked for the first time: the shape of what comes, shimmering. */
+function showLoading() {
+  const name = target === "local" ? "diesem Rechner" : target;
+  const bar = (cls) => {
+    const el = document.createElement("div");
+    el.className = `bone ${cls}`;
+    return el;
+  };
+  const cards = [0, 1].map(() => {
+    const card = document.createElement("li");
+    card.className = "job card skeleton";
+    const head = document.createElement("div");
+    head.className = "job-head";
+    const text = document.createElement("div");
+    text.append(bar("title"), bar("line"));
+    head.append(text, bar("badge"));
+    const steps = document.createElement("div");
+    steps.className = "bone-steps";
+    for (let i = 0; i < 8; i++) steps.append(bar("step"));
+    const actions = document.createElement("div");
+    actions.className = "bone-actions";
+    actions.append(bar("button"), bar("button"));
+    card.append(head, steps, actions);
+    return card;
+  });
+  $("#jobs").replaceChildren(...cards);
+  $("#jobs-empty").hidden = true;
+  $("#jobs-note").textContent = `Verbinde mit ${name} …`;
+  $("#target-state").className = "dot pending";
+}
+
 async function refresh() {
+  // An answer for a computer no longer chosen is dropped: the list shows only the one chosen now.
+  const asked = target;
   await checkTarget();
+  if (asked !== target) return;
   const list = $("#jobs");
   if (!reachable) {
     list.replaceChildren();
@@ -339,6 +373,7 @@ async function refresh() {
   }
   try {
     const jobs = await invoke("api", { target, method: "GET", path: "/jobs", body: null });
+    if (asked !== target) return;
     list.replaceChildren(...jobs.map(renderJob));
     $("#jobs-empty").hidden = jobs.length > 0;
     const running = jobs.filter((j) => j.state === "running").length;
@@ -508,7 +543,11 @@ async function init() {
   updateRanges();
   $("#order").addEventListener("input", updateRanges);
   $("#order").addEventListener("submit", order);
-  $("#target").addEventListener("change", async (e) => { target = e.target.value; await refresh(); });
+  $("#target").addEventListener("change", async (e) => {
+    target = e.target.value;
+    showLoading();
+    await refresh();
+  });
   $("#local-start").addEventListener("click", startLocal);
   $("#open-settings").addEventListener("click", openSettings);
   $("#save-settings").addEventListener("click", saveSettings);
@@ -542,6 +581,7 @@ async function init() {
       if (picked) $(`#settings-form [name=${button.dataset.pick}]`).value = picked;
     });
   }
+  showLoading();
   if (!config.local.mods) {
     openSettings();
   } else {

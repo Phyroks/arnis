@@ -69,6 +69,27 @@ header {
 .dot { width: 12px; height: 12px; display: inline-block; background: #3a2a1a; box-shadow: inset 0 0 0 2px #000; }
 .dot.up { background: var(--ok-light); box-shadow: inset 0 0 0 2px var(--ok-2), 0 0 10px rgba(126, 224, 140, .6); }
 .dot.down { background: var(--red-dark); box-shadow: inset 0 0 0 2px #000; }
+.dot.pending { background: var(--lamp); box-shadow: inset 0 0 0 2px #7a4a10; animation: blink 0.8s steps(2, jump-none) infinite; }
+@keyframes blink { from { opacity: 1; } to { opacity: 0.25; } }
+
+/* Skeletons of job cards while a computer answers: grey bones in the cards' shape, a light passing over them in
+   hard steps, as pixels would. */
+.skeleton .bone {
+  background: linear-gradient(90deg, var(--field) 0 40%, #2a2a31 40% 60%, var(--field) 60% 100%);
+  background-size: 300% 100%;
+  border: 2px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  animation: shimmer 1.4s steps(12, end) infinite;
+}
+.skeleton .title { width: 180px; height: 18px; }
+.skeleton .line { width: 380px; height: 12px; margin-top: 8px; }
+.skeleton .badge { width: 72px; height: 22px; }
+.skeleton .bone-steps { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin: 18px 0 12px; }
+.skeleton .step { height: 12px; }
+.skeleton .bone-actions { display: flex; gap: 10px; }
+.skeleton .button { width: 110px; height: 36px; border-radius: 6px; }
+.skeleton:nth-child(2) .bone { animation-delay: 0.2s; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -50% 0; } }
 
 main {
   flex: 1;
