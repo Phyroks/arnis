@@ -1,0 +1,245 @@
+//! Railworld Studio: orders rail network worlds from railworld, either from a service it starts on this machine or
+//! from one on a server, follows them while they are built and saves what comes out.
+//!
+//! The page talks to the services only through these commands: no browser rules stand between it and a server,
+//! and a token never leaves the backend.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{Manager, State};
+
+/// The service on this machine: what it runs with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Local {
+    railworld: String,
+    railgen: String,
+    mods: String,
+    java: String,
+    /// Where its jobs and their worlds are kept.
+    root: String,
+    parallel: u32,
+    port: u16,
+}
+
+/// A service on a server.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct Remote {
+    name: String,
+    url: String,
+    token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Config {
+    local: Local,
+    remotes: Vec<Remote>,
+}
+
+impl Default for Local {
+    fn default() -> Local {
+        // In development the programs built beside this app.
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        Local {
+            railworld: repo.join(format!("railworld/target/release/railworld{exe}")).to_string_lossy().into(),
+            railgen: repo.join(format!("railgen/target/release/railgen{exe}")).to_string_lossy().into(),
+            mods: String::new(),
+            java: "java".into(),
+            root: String::new(),
+            parallel: 1,
+            port: 7878,
+        }
+    }
+}
+
+struct App {
+    config_path: PathBuf,
+    config: Mutex<Config>,
+    local: Mutex<Option<Child>>,
+}
+
+impl App {
+    fn config(&self) -> Config {
+        self.config.lock().unwrap().clone()
+    }
+
+    /// The address and token of a target: "local" or a remote's name.
+    fn target(&self, target: &str) -> Result<(String, Option<String>), String> {
+        let config = self.config();
+        if target == "local" {
+            return Ok((format!("http://127.0.0.1:{}", config.local.port), None));
+        }
+        let remote = config.remotes.iter().find(|r| r.name == target).ok_or(format!("no server named {target}"))?;
+        let token = Some(remote.token.clone()).filter(|t| !t.is_empty());
+        Ok((remote.url.trim_end_matches('/').to_string(), token))
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(30)).build()
+}
+
+fn request(method: &str, url: &str, token: &Option<String>) -> ureq::Request {
+    let mut req = agent().request(method, url);
+    if let Some(token) = token {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    req
+}
+
+/// The error a service gave, or what kept the request from it.
+fn failure(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, response) => {
+            let body: Value = response.into_json().unwrap_or(Value::Null);
+            body.get("error").and_then(|m| m.as_str()).map_or(format!("the service answered {code}"), str::to_string)
+        }
+        ureq::Error::Transport(t) => format!("not reachable: {t}"),
+    }
+}
+
+#[tauri::command]
+fn config_get(app: State<App>) -> Config {
+    app.config()
+}
+
+#[tauri::command]
+fn config_set(app: State<App>, config: Config) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&config).unwrap();
+    if let Some(dir) = app.config_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&app.config_path, text).map_err(|e| e.to_string())?;
+    *app.config.lock().unwrap() = config;
+    Ok(())
+}
+
+/// Starts the service on this machine unless it already runs; waits until it answers.
+#[tauri::command]
+async fn local_start(app: State<'_, App>) -> Result<(), String> {
+    let (url, _) = app.target("local")?;
+    if agent().get(&format!("{url}/health")).call().is_ok() {
+        return Ok(());
+    }
+    let local = app.config().local;
+    if local.mods.is_empty() {
+        return Err("Im Einstellungsdialog fehlt noch der Mods-Ordner.".into());
+    }
+    for (what, path) in [("railworld", &local.railworld), ("railgen", &local.railgen)] {
+        if !std::path::Path::new(path).exists() {
+            return Err(format!("{what} nicht gefunden: {path}"));
+        }
+    }
+    let root = if local.root.is_empty() { default_root(&app)? } else { PathBuf::from(&local.root) };
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let log = std::fs::File::create(root.join("service.log")).map_err(|e| e.to_string())?;
+    let child = Command::new(&local.railworld)
+        .args(["serve", "--listen", &format!("127.0.0.1:{}", local.port), "--parallel", &local.parallel.max(1).to_string()])
+        .arg("--root")
+        .arg(&root)
+        .args(["--mods", &local.mods, "--railgen", &local.railgen, "--java", &local.java])
+        // Its input stays open while the app runs; when it closes the service cancels its jobs and ends.
+        .args(["--exit-with-stdin", "yes"])
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", local.railworld))?;
+    *app.local.lock().unwrap() = Some(child);
+    for _ in 0..50 {
+        if agent().get(&format!("{url}/health")).call().is_ok() {
+            return Ok(());
+        }
+        if let Some(child) = app.local.lock().unwrap().as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("der Dienst hat sich beendet ({status}), siehe {}", root.join("service.log").display()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err("der Dienst antwortet nicht".into())
+}
+
+fn default_root(app: &App) -> Result<PathBuf, String> {
+    Ok(app.config_path.parent().ok_or("no config folder")?.join("railworld"))
+}
+
+#[tauri::command]
+fn local_stop(app: State<App>) {
+    if let Some(child) = app.local.lock().unwrap().take() {
+        stop(child);
+    }
+}
+
+/// Ends the local service the way it waits for: its input closed. It stops its servers first, within a minute or
+/// two; it is left to do that on its own.
+fn stop(mut child: Child) {
+    drop(child.stdin.take());
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// A call to a service: GET or POST of a path, the JSON it answers.
+#[tauri::command]
+async fn api(app: State<'_, App>, target: String, method: String, path: String, body: Option<Value>) -> Result<Value, String> {
+    let (url, token) = app.target(&target)?;
+    let req = request(&method, &format!("{url}{path}"), &token);
+    let response = match body {
+        Some(body) => req.send_json(body),
+        None => req.call(),
+    };
+    response.map_err(failure)?.into_json().map_err(|e| e.to_string())
+}
+
+/// Saves a job's file (world.zip, mods.zip) where the user chooses; returns where, or nothing if they did not.
+#[tauri::command]
+async fn download(app: State<'_, App>, target: String, id: String, file: String, name: String) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else {
+        return Ok(None);
+    };
+    let (url, token) = app.target(&target)?;
+    let mut req = request("GET", &format!("{url}/jobs/{id}/{file}"), &token);
+    req = req.timeout(Duration::from_secs(3600));
+    let response = req.call().map_err(failure)?;
+    let mut out = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::copy(&mut response.into_reader(), &mut out).map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().into()))
+}
+
+/// Lets the user pick a folder or a file for the settings.
+#[tauri::command]
+async fn pick(folder: bool) -> Option<String> {
+    let dialog = rfd::FileDialog::new();
+    let picked = if folder { dialog.pick_folder() } else { dialog.pick_file() };
+    picked.map(|p| p.to_string_lossy().into())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?.join("config.json");
+            let config = std::fs::read_to_string(&config_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick])
+        .build(tauri::generate_context!())
+        .expect("Railworld Studio could not start")
+        .run(|handle, event| {
+            // The local service ends with the app; jobs it was running are cancelled and can be ordered again.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(child) = handle.state::<App>().local.lock().unwrap().take() {
+                    stop(child);
+                }
+            }
+        });
+}

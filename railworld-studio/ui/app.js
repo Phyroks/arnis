@@ -1,0 +1,345 @@
+// Railworld Studio: the page. Everything it learns or sends goes through the backend's commands.
+const invoke = window.__TAURI__.core.invoke;
+
+const STEPS = {
+  server: "Server", survey: "Vermessen", plan: "Planen", works: "Erdbau",
+  tracks: "Gleise", signals: "Signale", catenary: "Oberleitung", package: "Packen",
+};
+const STATES = { waiting: "wartet", running: "läuft", done: "fertig", failed: "fehlgeschlagen" };
+const POLL_MS = 3000;
+
+let config = null;
+let target = "local";
+let reachable = false;
+
+const $ = (sel) => document.querySelector(sel);
+
+// ---- targets -------------------------------------------------------------------------------------------------
+
+function fillTargets() {
+  const select = $("#target");
+  select.replaceChildren();
+  const add = (value, label) => {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = label;
+    select.append(o);
+  };
+  add("local", "Dieser Rechner");
+  for (const r of config.remotes) add(r.name, r.name);
+  if (![...select.options].some((o) => o.value === target)) target = "local";
+  select.value = target;
+}
+
+async function checkTarget() {
+  const dot = $("#target-state");
+  try {
+    await invoke("api", { target, method: "GET", path: "/health", body: null });
+    reachable = true;
+    dot.className = "dot up";
+    dot.title = "erreichbar";
+  } catch (e) {
+    reachable = false;
+    dot.className = "dot down";
+    dot.title = String(e);
+  }
+  $("#local-start").hidden = reachable || target !== "local";
+  $("#order button[type=submit]").disabled = !reachable;
+  if (!reachable) {
+    $("#jobs-note").textContent = target === "local" ? "Der Dienst auf diesem Rechner läuft nicht." : "Server nicht erreichbar.";
+  }
+}
+
+async function startLocal() {
+  const button = $("#local-start");
+  button.disabled = true;
+  button.textContent = "startet …";
+  try {
+    await invoke("local_start");
+  } catch (e) {
+    $("#jobs-note").textContent = String(e);
+  }
+  button.disabled = false;
+  button.textContent = "Dienst starten";
+  await refresh();
+}
+
+// ---- order form ----------------------------------------------------------------------------------------------
+
+function formParams() {
+  const form = new FormData($("#order"));
+  const params = {};
+  for (const [key, value] of form.entries()) {
+    const v = String(value).trim();
+    if (v === "") continue;
+    params[key] = key === "name" ? v : Number(v);
+  }
+  if ("seed" in params && !Number.isInteger(params.seed)) delete params.seed;
+  return params;
+}
+
+function updateRanges() {
+  for (const out of document.querySelectorAll("output[data-for]")) {
+    const input = $(`input[name=${out.dataset.for}]`);
+    out.textContent = input.value + (out.dataset.unit || "");
+  }
+  // A rough guess from the builds so far: the area to survey and build on, and the stations' tracks.
+  const p = formParams();
+  const km = (2 * p.size) / 1000;
+  const minutes = Math.round(3 + 0.03 * km * km + 1.2 * p.stations + 0.8 * (p.branches || 0));
+  const fits = Math.floor((km * 1000) / p.spacing) ** 2;
+  let text = `Etwa ${minutes < 90 ? minutes + " Minuten" : (minutes / 60).toFixed(1) + " Stunden"} auf einem kräftigen Rechner.`;
+  if (p.stations > fits) text += ` Für ${p.stations} Bahnhöfe mit ${p.spacing} m Abstand ist die Karte eher zu klein.`;
+  $("#estimate").textContent = text;
+}
+
+async function order(event) {
+  event.preventDefault();
+  const error = $("#order-error");
+  error.hidden = true;
+  const button = $("#order button[type=submit]");
+  button.disabled = true;
+  try {
+    await invoke("api", { target, method: "POST", path: "/jobs", body: formParams() });
+    $("#order input[name=name]").value = "";
+    $("#order input[name=seed]").value = "";
+    await refresh();
+  } catch (e) {
+    error.textContent = String(e);
+    error.hidden = false;
+  }
+  button.disabled = !reachable;
+}
+
+// ---- jobs ----------------------------------------------------------------------------------------------------
+
+function duration(seconds) {
+  if (seconds < 60) return `${seconds} s`;
+  const m = Math.floor(seconds / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+function describe(p) {
+  const km = ((2 * p.size) / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 });
+  return `${km} × ${km} km · ${p.stations} Bahnhöfe · ${p.spacing} m Abstand · ${p.branches} Nebenbahnen · Seed ${p.seed}`;
+}
+
+// What the service reports, in German where it says something known.
+const ERRORS = [
+  [/^cancelled$/, "abgebrochen"],
+  [/^the service stopped while the job ran$/, "Der Dienst wurde beendet, während der Auftrag lief."],
+  [/found only (\d+) place\(s\) level and dry enough/, "Nur $1 Plätze eben und trocken genug für einen Bahnhof: größere Karte oder kleinerer Abstand."],
+  [/no way through the terrain/, "Zwischen zwei Bahnhöfen fand sich keine Trasse durch das Gelände: anderer Seed oder größere Karte."],
+];
+
+function german(message) {
+  for (const [pattern, text] of ERRORS) {
+    const m = message.match(pattern);
+    if (m) return text.replace(/\$(\d)/g, (_, i) => m[i]);
+  }
+  return message;
+}
+
+/// The built network in a line, from what the steps reported.
+function summary(job) {
+  const detail = (name) => job.steps.find((s) => s.name === name)?.detail || "";
+  const n = (text, re) => (text.match(re) || [])[1];
+  const parts = [];
+  const tracks = detail("tracks");
+  const laid = n(tracks, /(\d+) of \d+ connections laid/);
+  if (laid) parts.push(`${laid} Gleisverbindungen`);
+  const stops = n(tracks, /(\d+) of \d+ stops/);
+  if (stops) parts.push(`${stops} Halte`);
+  const signals = n(detail("signals"), /signals: (\d+) set/);
+  if (signals) parts.push(`${signals} Signale`);
+  const masts = n(detail("catenary"), /done: (\d+) masts/);
+  if (masts) parts.push(`${masts} Oberleitungsmasten`);
+  const size = n(detail("package"), /\((\d+) MB\)/);
+  if (size) parts.push(`${size} MB`);
+  return parts.join(" · ");
+}
+
+function renderJob(job) {
+  const node = $("#job-template").content.firstElementChild.cloneNode(true);
+  node.dataset.id = job.id;
+  node.querySelector(".job-name").textContent = job.params.name;
+  node.querySelector(".job-params").textContent = describe(job.params);
+  const badge = node.querySelector(".badge");
+  badge.textContent = STATES[job.state] || job.state;
+  badge.classList.add(job.state);
+
+  const now = Math.floor(Date.now() / 1000);
+  const steps = node.querySelector(".steps");
+  let current = null;
+  for (const step of job.steps) {
+    const li = document.createElement("li");
+    li.className = step.state;
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("div");
+    fill.className = "fill";
+    const percent = step.state === "done" ? 100 : step.state === "running" ? Math.max(4, step.progress || 0) : 0;
+    fill.style.width = percent + "%";
+    bar.append(fill);
+    li.append(bar, STEPS[step.name] || step.name);
+    li.title = step.detail || "";
+    steps.append(li);
+    if (step.state === "running" || step.state === "failed") current = step;
+  }
+
+  const started = job.steps[0].started;
+  const finished = [...job.steps].reverse().find((s) => s.finished)?.finished;
+  let detail = "";
+  if (job.state === "running" && current) {
+    detail = `${STEPS[current.name]}${current.progress ? " " + current.progress + " %" : ""} · seit ${duration(now - started)}`;
+  } else if (job.state === "done" && started && finished) {
+    detail = `In ${duration(finished - started)} gebaut · ${summary(job)}`;
+  }
+  node.querySelector(".job-detail").textContent = detail;
+  node.querySelector(".job-error").textContent = job.state === "failed" ? german(job.error || "") : "";
+
+  const actions = node.querySelector(".job-actions");
+  const action = (label, fn, cls) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (cls) b.className = cls;
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await fn(); } catch (e) { node.querySelector(".job-error").textContent = String(e); }
+      b.disabled = false;
+    });
+    actions.append(b);
+  };
+  if (job.state === "waiting" || job.state === "running") {
+    action("Abbrechen", async () => {
+      await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/cancel`, body: null });
+      await refresh();
+    }, "danger");
+  }
+  if (job.state === "done") {
+    const save = async (file, name) => {
+      const where = await invoke("download", { target, id: job.id, file, name });
+      if (where) node.querySelector(".job-detail").textContent = `Gespeichert: ${where}`;
+    };
+    action("Welt speichern", () => save("world.zip", `${job.params.name}.zip`), "primary");
+    action("Mods speichern", () => save("mods.zip", `${job.params.name}-mods.zip`));
+  }
+  return node;
+}
+
+async function refresh() {
+  await checkTarget();
+  const list = $("#jobs");
+  if (!reachable) {
+    list.replaceChildren();
+    $("#jobs-empty").hidden = true;
+    return;
+  }
+  try {
+    const jobs = await invoke("api", { target, method: "GET", path: "/jobs", body: null });
+    list.replaceChildren(...jobs.map(renderJob));
+    $("#jobs-empty").hidden = jobs.length > 0;
+    const running = jobs.filter((j) => j.state === "running").length;
+    const waiting = jobs.filter((j) => j.state === "waiting").length;
+    $("#jobs-note").textContent = running || waiting ? `${running} läuft, ${waiting} wartet` : "";
+  } catch (e) {
+    $("#jobs-note").textContent = String(e);
+  }
+}
+
+// ---- settings ------------------------------------------------------------------------------------------------
+
+function remoteRow(remote = { name: "", url: "", token: "" }) {
+  const row = document.createElement("div");
+  row.className = "remote";
+  for (const [key, placeholder, type] of [["name", "Name", "text"], ["url", "https://server:7878", "url"], ["token", "Token", "password"]]) {
+    const input = document.createElement("input");
+    input.name = key;
+    input.placeholder = placeholder;
+    input.type = type;
+    input.value = remote[key] || "";
+    row.append(input);
+  }
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "ghost danger";
+  remove.textContent = "Entfernen";
+  remove.addEventListener("click", () => row.remove());
+  row.append(remove);
+  return row;
+}
+
+function openSettings() {
+  const form = $("#settings-form");
+  for (const [key, value] of Object.entries(config.local)) {
+    if (form.elements[key]) form.elements[key].value = value;
+  }
+  $("#remotes").replaceChildren(...config.remotes.map(remoteRow));
+  $("#settings-error").hidden = true;
+  $("#settings").showModal();
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const form = $("#settings-form");
+  const local = { ...config.local };
+  for (const key of Object.keys(local)) {
+    if (!form.elements[key]) continue;
+    local[key] = typeof local[key] === "number" ? Number(form.elements[key].value) : form.elements[key].value.trim();
+  }
+  const remotes = [...document.querySelectorAll("#remotes .remote")]
+    .map((row) => ({
+      name: row.querySelector("[name=name]").value.trim(),
+      url: row.querySelector("[name=url]").value.trim(),
+      token: row.querySelector("[name=token]").value,
+    }))
+    .filter((r) => r.name && r.url);
+  const names = remotes.map((r) => r.name);
+  if (names.includes("local") || new Set(names).size !== names.length) {
+    const error = $("#settings-error");
+    error.textContent = "Jeder Server braucht einen eigenen Namen (nicht „local“).";
+    error.hidden = false;
+    return;
+  }
+  config = { local, remotes };
+  try {
+    await invoke("config_set", { config });
+  } catch (e) {
+    $("#settings-error").textContent = String(e);
+    $("#settings-error").hidden = false;
+    return;
+  }
+  $("#settings").close();
+  fillTargets();
+  await refresh();
+}
+
+// ---- start ---------------------------------------------------------------------------------------------------
+
+async function init() {
+  config = await invoke("config_get");
+  fillTargets();
+  updateRanges();
+  $("#order").addEventListener("input", updateRanges);
+  $("#order").addEventListener("submit", order);
+  $("#target").addEventListener("change", async (e) => { target = e.target.value; await refresh(); });
+  $("#local-start").addEventListener("click", startLocal);
+  $("#open-settings").addEventListener("click", openSettings);
+  $("#save-settings").addEventListener("click", saveSettings);
+  $("#add-remote").addEventListener("click", () => $("#remotes").append(remoteRow()));
+  for (const button of document.querySelectorAll("[data-pick]")) {
+    button.addEventListener("click", async () => {
+      const picked = await invoke("pick", { folder: button.dataset.folder === "1" });
+      if (picked) $(`#settings-form [name=${button.dataset.pick}]`).value = picked;
+    });
+  }
+  if (!config.local.mods) {
+    openSettings();
+  } else {
+    await invoke("local_start").catch(() => {});
+  }
+  await refresh();
+  setInterval(refresh, POLL_MS);
+}
+
+init();

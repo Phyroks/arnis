@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Railworld Studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 26 L14 6 M26 26 L18 6 M8 21h16 M10 16h12 M12 11h8" /></svg>
+      <span>Railworld Studio</span>
+    </div>
+    <div class="target">
+      <label for="target">Rechner</label>
+      <select id="target"></select>
+      <span id="target-state" class="dot" title=""></span>
+      <button id="local-start" class="ghost" hidden>Dienst starten</button>
+    </div>
+    <button id="open-settings" class="ghost">Einstellungen</button>
+  </header>
+
+  <main>
+    <section class="panel order">
+      <h2>Neue Welt</h2>
+      <form id="order">
+        <label>Name
+          <input name="name" placeholder="z. B. Mittelgebirge" maxlength="60">
+        </label>
+        <label>Seed
+          <input name="seed" placeholder="leer = zufällig" inputmode="numeric">
+        </label>
+        <label>Kartengröße
+          <select name="size">
+            <option value="2048">4 × 4 km</option>
+            <option value="4096">8 × 8 km</option>
+            <option value="8192" selected>16 × 16 km</option>
+            <option value="12288">24 × 24 km</option>
+            <option value="16384">32 × 32 km</option>
+          </select>
+        </label>
+        <label class="range">Bahnhöfe <output data-for="stations"></output>
+          <input type="range" name="stations" min="2" max="60" value="20">
+        </label>
+        <label class="range">Bahnhofsabstand <output data-for="spacing" data-unit=" m"></output>
+          <input type="range" name="spacing" min="400" max="3000" step="100" value="1400">
+        </label>
+        <label class="range">Nebenbahnen <output data-for="branches"></output>
+          <input type="range" name="branches" min="0" max="30" value="8">
+        </label>
+        <details>
+          <summary>Mehr</summary>
+          <label>Vermessungsraster
+            <select name="survey_step">
+              <option value="8">8 Blöcke (genau, langsam)</option>
+              <option value="16" selected>16 Blöcke</option>
+              <option value="32">32 Blöcke (grob, schnell)</option>
+            </select>
+          </label>
+          <label>Speicher des Servers (GB)
+            <input name="memory_gb" type="number" min="2" max="512" value="16">
+          </label>
+        </details>
+        <p id="estimate" class="hint"></p>
+        <button type="submit" class="primary">Welt generieren</button>
+        <p id="order-error" class="error" hidden></p>
+      </form>
+    </section>
+
+    <section class="panel jobs">
+      <div class="jobs-head">
+        <h2>Aufträge</h2>
+        <span id="jobs-note" class="hint"></span>
+      </div>
+      <ul id="jobs"></ul>
+      <p id="jobs-empty" class="empty" hidden>Noch keine Welten auf diesem Rechner. Links eine bestellen.</p>
+    </section>
+  </main>
+
+  <dialog id="settings">
+    <form method="dialog" id="settings-form">
+      <h2>Einstellungen</h2>
+      <fieldset>
+        <legend>Dieser Rechner</legend>
+        <label>Mods für Minecraft 1.21.1 (Ordner)
+          <span class="pick"><input name="mods" required><button type="button" data-pick="mods" data-folder="1">…</button></span>
+        </label>
+        <label>Java 21
+          <span class="pick"><input name="java"><button type="button" data-pick="java">…</button></span>
+        </label>
+        <label>railworld
+          <span class="pick"><input name="railworld"><button type="button" data-pick="railworld">…</button></span>
+        </label>
+        <label>railgen
+          <span class="pick"><input name="railgen"><button type="button" data-pick="railgen">…</button></span>
+        </label>
+        <label>Ablage der Welten (leer = App-Ordner)
+          <span class="pick"><input name="root"><button type="button" data-pick="root" data-folder="1">…</button></span>
+        </label>
+        <div class="row">
+          <label>Gleichzeitig <input name="parallel" type="number" min="1" max="16"></label>
+          <label>Port <input name="port" type="number" min="1024" max="65535"></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Server</legend>
+        <div id="remotes"></div>
+        <button type="button" id="add-remote" class="ghost">Server hinzufügen</button>
+      </fieldset>
+      <p id="settings-error" class="error" hidden></p>
+      <div class="actions">
+        <button value="cancel" class="ghost">Abbrechen</button>
+        <button id="save-settings" value="save" class="primary">Speichern</button>
+      </div>
+    </form>
+  </dialog>
+
+  <template id="job-template">
+    <li class="job">
+      <div class="job-head">
+        <div>
+          <h3 class="job-name"></h3>
+          <p class="job-params hint"></p>
+        </div>
+        <span class="badge"></span>
+      </div>
+      <ol class="steps"></ol>
+      <p class="job-detail hint"></p>
+      <p class="job-error error"></p>
+      <div class="job-actions"></div>
+    </li>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>

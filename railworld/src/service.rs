@@ -25,10 +25,33 @@ struct Queue {
     ready: Condvar,
 }
 
-pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>) -> Result<(), String> {
+pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, exit_with_stdin: bool) -> Result<(), String> {
     let env = Arc::new(env);
     let queue = Arc::new(Queue { waiting: Mutex::new(VecDeque::new()), ready: Condvar::new() });
     recover(&env.root, &queue)?;
+    if exit_with_stdin {
+        // Started by the app, which keeps our input open while it runs: when it ends, so does the service, and its
+        // jobs are cancelled first so that no Minecraft server is left running without anyone to stop it.
+        let root = env.root.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            for id in ids(&root) {
+                let dir = root.join("jobs").join(&id);
+                if Status::load(&dir).is_ok_and(|s| s.state == State::Running || s.state == State::Waiting) {
+                    let _ = std::fs::write(dir.join(job::CANCEL), "");
+                }
+            }
+            // The jobs see the cancel within seconds and stop their servers, which takes up to a minute.
+            for _ in 0..120 {
+                let running = ids(&root).iter().any(|id| Status::load(&root.join("jobs").join(id)).is_ok_and(|s| s.state == State::Running));
+                if !running {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            std::process::exit(0);
+        });
+    }
     for _ in 0..parallel.max(1) {
         let (env, queue) = (env.clone(), queue.clone());
         std::thread::spawn(move || loop {

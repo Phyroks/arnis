@@ -19,7 +19,8 @@ const USAGE: &str = "usage: railworld run   --root DIR --mods DIR --railgen PATH
 
 run generates one world and waits until it is done; serve takes jobs over HTTP (see service.rs) and runs
 --parallel of them at a time (default 1) on --listen (default 127.0.0.1:7878); with --token (or RAILWORLD_TOKEN)
-every request needs it. Jobs live in ROOT/jobs/<id>, their status in job.json there.
+every request needs it; with --exit-with-stdin yes it cancels its jobs and ends when its input closes (as when the
+app that started it ends). Jobs live in ROOT/jobs/<id>, their status in job.json there.
   --mods DIR       the mod jars for NeoForge 1.21.1 the server loads and the world is played with
   --railgen PATH   the railgen program that plans the network
   --java PATH      Java 21 (default: java)
@@ -91,11 +92,12 @@ fn run() -> Result<(), String> {
             let listen = opts.remove("listen").unwrap_or_else(|| "127.0.0.1:7878".into());
             let parallel = opts.remove("parallel").map_or(Ok(1), |v| v.parse().map_err(|_| "--parallel needs a number".to_string()))?;
             let token = opts.remove("token").or_else(|| std::env::var("RAILWORLD_TOKEN").ok()).filter(|t| !t.is_empty());
+            let exit_with_stdin = opts.remove("exit-with-stdin").is_some_and(|v| v == "yes");
             unknown(&opts)?;
             if token.is_none() && !listen.starts_with("127.0.0.1") && !listen.starts_with("localhost") {
                 return Err("serving beyond this machine needs a --token".into());
             }
-            service::serve(env, &listen, parallel, token)
+            service::serve(env, &listen, parallel, token, exit_with_stdin)
         }
         "status" => {
             let jobs = root.join("jobs");
