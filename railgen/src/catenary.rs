@@ -264,9 +264,18 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
                 taken.insert((pos[0], pos[2]));
                 // Minecraft's yaw: south 0°, west 90°, north 180°, east 270°.
                 let yaw = (-toward.x).atan2(toward.z);
-                let yaw16 = (yaw.to_degrees().rem_euclid(360.0) / 22.5).round() as u32 % 16;
+                let mut yaw16 = (yaw.to_degrees().rem_euclid(360.0) / 22.5).round() as u32 % 16;
+                // Pantographs & Wires draws a cantilever turned 45° from its facing with its insulators beside the
+                // mast, not on it: such an arm turns a step back toward its facing, which keeps its mast where it is,
+                // and reaches as far further out as it now points off the track.
+                let mut slant = 1.0;
+                if yaw16 % 4 == 2 {
+                    yaw16 = (yaw16 + 1) % 16;
+                    let off = yaw.to_degrees() - yaw16 as f64 * 22.5;
+                    slant = off.to_radians().cos().abs().max(0.5);
+                }
                 // From the mast's middle to the wire, the mod counts half a block more.
-                let width = (mast.sub(here).len() - 0.5).clamp(1.5, 6.5);
+                let width = ((mast.sub(here).len() - 0.5) / slant).clamp(1.5, 6.5);
                 let main = net.tracks[k].tags.iter().any(|(key, v)| *key == "usage" && v == "main")
                     && !net.tracks[k].tags.iter().any(|(key, _)| *key == "service");
                 // The feeder runs on through the stations, over the masts of their platform tracks.
