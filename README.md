@@ -1,116 +1,53 @@
-<img src="assets/git/banner.png" width="100%" alt="Banner">
+<img src="railworld-studio/icons/icon.png" width="96" alt="Railworld" align="right">
 
-# Arnis [![CI Build Status](https://github.com/louis-e/arnis/actions/workflows/ci-build.yml/badge.svg)](https://github.com/louis-e/arnis/actions) [<img alt="GitHub Release" src="https://img.shields.io/github/v/release/louis-e/arnis" />](https://github.com/louis-e/arnis/releases) [<img alt="GitHub Downloads (all assets, all releases" src="https://img.shields.io/github/downloads/louis-e/arnis/total" />](https://github.com/louis-e/arnis/releases) [![Download here](https://img.shields.io/badge/Download-here-green)](https://github.com/louis-e/arnis/releases) [![Discord](https://img.shields.io/discord/1326192999738249267?label=Discord&color=%237289da)](https://discord.gg/mA2g69Fhxq)
+# Railworld
 
-Arnis creates complex and accurate Minecraft Java Edition (1.21.4+), Bedrock Edition, Luanti (Minetest) and Hytale worlds that reflect real-world geography, topography, and architecture.
+Minecraft-Welten mit einem realistischen deutschen Bahnnetz, auf Knopfdruck. Railworld legt eine Landschaft an,
+vermisst sie, plant darauf Bahnhöfe, Hauptstrecken, Schnellfahrstrecken und Nebenbahnen und baut das Netz mit
+[Create](https://modrinth.com/mod/create) für **Minecraft 1.21.1 mit NeoForge**: Erdbau, Brücken und Tunnel,
+Gleise und Weichen, Signale und Oberleitung. Heraus kommt eine fertige Welt zum Spielen.
 
-This free and open source project is designed to handle large-scale geographic data from the real world and generate detailed Minecraft worlds. The algorithm processes geospatial data from OpenStreetMap as well as elevation data to create an accurate Minecraft representation of terrain and architecture.
-Generate your hometown, big cities, and natural landscapes with ease!
+## Teile
 
-_**Want mobile generation or larger map sizes?** [MapSmith](https://arnismc.com/mapsmith/) generates worlds in your browser, no install required._
+| Ordner | Was es ist |
+|---|---|
+| [`railworld-studio/`](railworld-studio) | Die App: Welten bestellen, den Netzplan auf der Karte ansehen und freigeben, die fertige Welt speichern. Rechnet auf diesem Rechner oder auf eigenen Servern. |
+| [`railworld/`](railworld) | Der Dienst, der die Welten baut: ein NeoForge-Server je Auftrag, Gelände, Vermessung, Planung, Bau, Zip. Mit Install-Script und Docker-Image für Server. |
+| [`railgen/`](railgen) | Der Planer: Bahnhöfe, Trassen, Brücken und Tunnel, Signale und Oberleitung auf dem vermessenen Gelände. |
 
-![Minecraft Preview](assets/git/preview.jpg)
-<i>This GitHub page and [arnismc.com](https://arnismc.com) are the only official project websites. Do not download Arnis from any other website.</i>
+Gebaut wird die Welt von den Mods Create Optimized Rails (Erdbau, Gleise, Oberleitung) und Create Managed Railways
+(Signale), dazu Create: Pantographs & Wires. Die App schickt die Mods selbst an ihre Server.
 
-## :keyboard: Usage
-<img width="60%" src="assets/git/gui.png"><br>
-Download the [latest release](https://github.com/louis-e/arnis/releases/) or [compile](#trophy-open-source) the project on your own.
+## Ablauf
 
-Choose your area on the map using the rectangle tool, then simply click on <i>Start Generation</i>!
-Additionally, you can customize various generation settings, such as world scale, spawn point, or building interior generation.
+1. In der App eine Welt bestellen: Kartengröße, Bahnhöfe, Abstand, Nebenbahnen, Seed.
+2. Der Dienst legt die Welt an, vermisst das Gelände und plant das Netz.
+3. Die App zeigt den Netzplan auf der Karte: **So bauen** oder **Anderer Seed**. Wer das nicht braucht, lässt die
+   Welt ohne Rückfrage durchbauen.
+4. Der Dienst baut das Netz. Danach lässt sich die Welt samt Mods aus der App speichern.
 
-## 📚 Documentation
+## Einen Server einrichten
 
-<img src="assets/git/documentation.png" width="100%" alt="Banner">
+In der App unter **Einstellungen → Server hinzufügen** stehen beide Befehle mit Token zum Kopieren.
 
-Full documentation is available in the [GitHub Wiki](https://github.com/louis-e/arnis/wiki/), covering topics such as generation settings, command line usage, technical explanations, FAQs and contribution guidelines.
+Mit systemd (Ubuntu, Debian, Fedora …):
 
-[backgroundvid.webm](https://github.com/user-attachments/assets/420acc19-a850-418e-8397-1a45b05582ab)
+```sh
+curl -fsSL https://raw.githubusercontent.com/Phyroks/railworld/main/railworld/install.sh | sudo sh -s -- --token <token>
+```
 
-## :trophy: Open Source
-#### Key objectives of this project
-- **Modularity**: Ensure that all components (e.g., data fetching, processing, and world generation) are cleanly separated into distinct modules for better maintainability and scalability.
-- **Performance Optimization**: We aim to maintain strong performance and fast world generation.
-- **Comprehensive Documentation**: Detailed in-code documentation for a clear structure and logic.
-- **User-Friendly Experience**: Focus on making the project easy to use for end users.
-- **Cross-Platform Support**: We want this project to run smoothly on Windows, macOS, and Linux.
+Mit Docker:
 
-#### How to contribute
-This project is open source and welcomes contributions from everyone! Whether you're interested in fixing bugs, improving performance, adding new features, or enhancing documentation, your input is valuable. Simply fork the repository, make your changes, and submit a pull request. Please respect the above-mentioned key objectives. Contributions of all levels are appreciated, and your efforts help improve this tool for everyone.
+```sh
+docker run -d --name railworld --restart unless-stopped -p 7878:7878 \
+  -e RAILWORLD_TOKEN=<token> -v railworld:/data ghcr.io/phyroks/railworld:latest
+```
 
-Command line Build: ```cargo run --release --no-default-features -- --output-dir="C:/YOUR_PATH/.minecraft/saves" --bbox="min_lat,min_lng,max_lat,max_lng"```<br>
-GUI Build: ```cargo run --release```<br>
+Beide geben am Ende die Adresse aus, die in der App einzutragen ist. Die Programme baut der Workflow
+[`railworld.yml`](.github/workflows/railworld.yml) bei jedem Push ins Release `railworld-latest` und nach ghcr.io.
 
-All command line options, like the generation modes, winter and One World, are explained on the [Command Line Usage](https://github.com/louis-e/arnis/wiki/Command-Line-Usage) wiki page.
+## Herkunft
 
-After your pull request is merged, I will take care of regularly creating update releases which will include your changes.
-
-If you are using Nix, you can run the program directly with `nix run github:louis-e/arnis -- --output-dir=YOUR_PATH/.minecraft/saves --bbox="min_lat,min_lng,max_lat,max_lng"`
-
-## :star: Star History
-
-<a href="https://star-history.com/#louis-e/arnis&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=louis-e/arnis&Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=louis-e/arnis&Date&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=louis-e/arnis&Date&type=Date" />
- </picture>
-</a>
-
-## :newspaper: Academic & Press Recognition
-
-<img src="assets/git/recognition.png" width="100%" alt="Banner">
-
-Arnis has been recognized in various academic and press publications after gaining more attention in December 2024.
-
-[Building realistic Minecraft worlds with Open Data on AWS: How Arnis uses elevation datasets at scale](https://aws.amazon.com/de/blogs/publicsector/building-realistic-minecraft-worlds-with-open-data-on-aws-how-arnis-uses-elevation-datasets-at-scale/)
-
-[Floodcraft: Game-based Interactive Learning Environment using Minecraft for Flood Mitigation and Preparedness for K-12 Education](https://www.researchgate.net/publication/384644535_Floodcraft_Game-based_Interactive_Learning_Environment_using_Minecraft_for_Flood_Mitigation_and_Preparedness_for_K-12_Education)
-
-[Hackaday: Bringing OpenStreetMap Data into Minecraft](https://hackaday.com/2024/12/30/bringing-openstreetmap-data-into-minecraft/)
-
-[TomsHardware: Minecraft Tool Lets You Create Scale Replicas of Real-World Locations](https://www.tomshardware.com/video-games/pc-gaming/minecraft-tool-lets-you-create-scale-replicas-of-real-world-locations-arnis-uses-geospatial-data-from-openstreetmap-to-generate-minecraft-maps)
-
-[XDA Developers: Hometown Minecraft Map: Arnis](https://www.xda-developers.com/hometown-minecraft-map-arnis/)
-
-Free to use press assets, including screenshots and logos, can be found [here](https://arnismc.com/presskit/).
-
-## :lock: Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-The Windows executable is built from this repository by the [release workflow](.github/workflows/release.yml) on GitHub-hosted runners and is only signed after a maintainer approves the signing request. All roles (committer, reviewer and approver) are held by [louis-&#8288;e](https://github.com/louis-e).
-
-Privacy policy: https://arnismc.com/privacypolicy.html
-
-## :copyright: License Information
-Copyright (c) 2022-2026 Louis Erbkamm (louis-e)
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.[^3]
-
-The Luanti block-name mapping in `src/luanti_block_map.rs` is derived from [MC2MT](https://github.com/rollerozxa/MC2MT) by rollerozxa and is licensed under the GNU Lesser General Public License v2.1 or later. The full attribution and license header are preserved in that file.
-
-Hytale is a trademark of Hypixel Studios. Arnis is not affiliated with or endorsed by Hypixel Studios.
-
-Download Arnis only from the official source https://arnismc.com or https://github.com/louis-e/arnis/. Every other website providing a download and claiming to be affiliated with the project is unofficial and may be malicious.
-
-The logo was made by @nxfx21.
-
-NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
-
-
-[^1]: https://en.wikipedia.org/wiki/OpenStreetMap
-
-[^2]: https://en.wikipedia.org/wiki/Arnis,_Germany
-
-[^3]: https://github.com/louis-e/arnis/blob/main/LICENSE
+Railworld ist aus [Arnis](https://github.com/louis-e/arnis) hervorgegangen, das Minecraft-Welten aus OpenStreetMap
+erzeugt. Dessen Code liegt weiter in diesem Repository (`src/`, die Arnis-App und ihr Import von Bahnstrecken aus
+OpenStreetMap); seine Beschreibung steht in [README-arnis.md](README-arnis.md).

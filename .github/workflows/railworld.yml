@@ -6,7 +6,7 @@ name: railworld
 on:
   push:
     branches:
-      - rail-network-generator
+      - main
     paths:
       - 'railworld/**'
       - 'railgen/**'
@@ -73,7 +73,7 @@ jobs:
           gh release delete railworld-latest --cleanup-tag --yes || true
           gh release create railworld-latest --prerelease --target "$GITHUB_SHA" \
             --title "railworld (latest)" \
-            --notes "The world generator service for Railworld Studio, built from $GITHUB_SHA. Install on a Linux server with: curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/rail-network-generator/railworld/install.sh | sudo bash" \
+            --notes "The world generator service for Railworld Studio, built from $GITHUB_SHA. Install on a Linux server with: curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/railworld/install.sh | sudo sh -s -- --token <token>" \
             artifacts/railworld-linux-*.tar.gz railworld/install.sh
 
   docker:

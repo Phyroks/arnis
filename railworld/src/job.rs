@@ -22,6 +22,10 @@ pub struct Params {
     pub branches: u32,
     /// The server's memory.
     pub memory_gb: u32,
+    /// Whether the job waits after planning until someone has looked at the plan and approved it; else it builds
+    /// straight on.
+    #[serde(default)]
+    pub review: bool,
 }
 
 impl Params {
@@ -54,6 +58,7 @@ impl Params {
             spacing: number("spacing", 1400, 200, 10000)? as u32,
             branches: number("branches", 8, 0, 100)? as u32,
             memory_gb: number("memory_gb", 16, 2, 512)? as u32,
+            review: v.get("review").map_or(Ok(true), |r| r.as_bool().or_else(|| r.as_str().map(|s| s == "yes" || s == "true")).ok_or("review is yes or no"))?,
         })
     }
 }
@@ -96,6 +101,8 @@ pub struct Env {
 pub enum State {
     Waiting,
     Running,
+    /// Planned and waiting for the plan to be approved (or a new seed): no server runs for it meanwhile.
+    Review,
     Done,
     Failed,
 }
@@ -172,7 +179,8 @@ pub fn run(dir: &Path, env: &Env) -> Result<(), String> {
     let mut job = Job { dir: dir.to_path_buf(), status, step: 0 };
     let result = job.steps(env);
     match &result {
-        Ok(()) => job.status.state = State::Done,
+        Ok(Outcome::Built) => job.status.state = State::Done,
+        Ok(Outcome::Review) => job.status.state = State::Review,
         Err(e) => {
             job.status.state = State::Failed;
             job.status.error = Some(e.clone());
@@ -183,7 +191,37 @@ pub fn run(dir: &Path, env: &Env) -> Result<(), String> {
         }
     }
     job.status.save(dir);
-    result
+    result.map(|_| ())
+}
+
+/// Approves a planned job: it waits to be built. Returns whether it was waiting for that.
+pub fn approve(dir: &Path) -> Result<bool, String> {
+    let mut status = Status::load(dir)?;
+    if status.state != State::Review {
+        return Ok(false);
+    }
+    status.state = State::Waiting;
+    status.save(dir);
+    Ok(true)
+}
+
+/// Sets a job aside for good: cancelled (or discarded for another seed), its unbuilt world taken away; what it
+/// planned stays for a look back. A job running is only told to stop, which it does within seconds.
+pub fn discard(dir: &Path, why: &str) -> Result<(), String> {
+    let _ = std::fs::write(dir.join(CANCEL), "");
+    let mut status = Status::load(dir)?;
+    if matches!(status.state, State::Waiting | State::Review) {
+        status.state = State::Failed;
+        status.error = Some(why.into());
+        status.save(dir);
+        if why == "discarded" {
+            // The world of a plan not taken is of no more use; its picture is kept beside the job.
+            let world = dir.join("server/world");
+            let _ = std::fs::copy(world.join("rail_preview.json"), dir.join("rail_preview.json"));
+            let _ = std::fs::remove_dir_all(dir.join("server"));
+        }
+    }
+    Ok(())
 }
 
 struct Job {
@@ -231,13 +269,26 @@ impl Job {
         server.wait_for(marker, Duration::from_secs(hours * 3600), &mut |l| self.line(l)).map(|l| message(&l))
     }
 
-    fn steps(&mut self, env: &Env) -> Result<(), String> {
+    fn done(&self, name: &str) -> bool {
+        self.status.steps.iter().any(|s| s.name == name && s.state == State::Done)
+    }
+
+    /// Runs the steps not done yet: from the start, or after an approved plan from the works on. Returns whether the
+    /// job is built, or waits for its plan to be approved.
+    fn steps(&mut self, env: &Env) -> Result<Outcome, String> {
         let p = self.status.params.clone();
         let server_dir = self.dir.join("server");
         let world = server_dir.join("world");
+        let planned = self.done("plan");
 
-        self.begin("server");
+        if !planned {
+            self.begin("server");
+        } else {
+            // Back after the plan was approved: the server starts again on the world it surveyed.
+            self.begin("works");
+        }
         let installed = server::install(&env.root.join("cache"), &env.java, &mut |_| {})?;
+        // Every start with ports free now, and the mods as they are now.
         let ports = server::prepare(&server::Setup {
             installed: &installed,
             dir: &server_dir,
@@ -245,20 +296,37 @@ impl Job {
             memory_gb: p.memory_gb,
             mods: &env.mods,
         })?;
-        // Before the first start, so the world is created with it.
-        datapack::write(&server::vanilla_jar(&installed)?, &world.join("datapacks").join(datapack::NAME))?;
+        if !planned {
+            // Before the first start, so the world is created with it.
+            datapack::write(&server::vanilla_jar(&installed)?, &world.join("datapacks").join(datapack::NAME))?;
+        }
         let mut srv = server::Server::start(&server_dir, &env.java, &ports, self.dir.join(CANCEL))?;
         self.wait(&mut srv, "Done (", 1)?;
-        self.end(format!("NeoForge {} on port {}, seed {}", server::NEOFORGE, ports.game, p.seed));
+        if !planned {
+            self.end(format!("NeoForge {} on port {}, seed {}", server::NEOFORGE, ports.game, p.seed));
+            self.plan(env, &mut srv, &world)?;
+            if p.review {
+                // Nothing runs while someone looks at the plan, however long that takes.
+                srv.stop(&mut |_| {})?;
+                return Ok(Outcome::Review);
+            }
+        }
+        self.build(&mut srv)?;
+        self.package(srv, &server_dir, &world)?;
+        Ok(Outcome::Built)
+    }
 
+    /// Surveys the terrain and plans the network on it.
+    fn plan(&mut self, env: &Env, srv: &mut server::Server, world: &Path) -> Result<(), String> {
+        let p = self.status.params.clone();
         self.begin("survey");
         srv.command(&format!("execute positioned 0 100 0 run cor survey {} {}", p.size, p.survey_step))?;
-        let done = self.wait(&mut srv, "Survey done", 6)?;
+        let done = self.wait(srv, "Survey done", 6)?;
         self.end(done);
 
         self.begin("plan");
         let mut railgen = std::process::Command::new(&env.railgen);
-        railgen.arg(&world).args(["--stations", &p.stations.to_string(), "--spacing", &p.spacing.to_string()]);
+        railgen.arg(world).args(["--stations", &p.stations.to_string(), "--spacing", &p.spacing.to_string()]);
         // railgen takes only a positive number of branch lines; none is its default.
         if p.branches > 0 {
             railgen.args(["--branches", &p.branches.to_string()]);
@@ -270,29 +338,41 @@ impl Job {
             return Err(format!("railgen: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed")));
         }
         self.end(text.lines().last().unwrap_or("").to_string());
+        Ok(())
+    }
 
+    /// Builds the planned network: earthworks, tracks, signals, overhead line. The works step may have begun already
+    /// (with the server's start after an approved plan).
+    fn build(&mut self, srv: &mut server::Server) -> Result<(), String> {
         for (step, command, marker, hours) in [
             ("works", "cor works", "Rail works done", 12),
             ("tracks", "cor import arnis", "connections laid", 6),
             ("signals", "cmr signals arnis", "announcing the next", 6),
             ("catenary", "cor catenary", "Overhead line done", 6),
         ] {
-            self.begin(step);
+            if self.status.steps[self.step].name != step {
+                self.begin(step);
+            }
             srv.command(command)?;
-            let done = self.wait(&mut srv, marker, hours)?;
+            let done = self.wait(srv, marker, hours)?;
             self.end(done);
             if step == "tracks" {
                 // Create joins the laid track into its graph over the next ticks; signals need it there.
                 std::thread::sleep(Duration::from_secs(30));
             }
         }
+        Ok(())
+    }
 
+    /// Stops the server and puts the world and the mods into zips.
+    fn package(&mut self, srv: server::Server, server_dir: &Path, world: &Path) -> Result<(), String> {
+        let p = self.status.params.clone();
         self.begin("package");
         srv.stop(&mut |_| {})?;
         let out_dir = self.dir.join("out");
         std::fs::create_dir_all(out_dir.join("mods")).map_err(|e| e.to_string())?;
         let zip_path = out_dir.join(format!("{}.zip", p.name));
-        crate::pack::zip_world(&world, &p.name, &zip_path)?;
+        crate::pack::zip_world(world, &p.name, &zip_path)?;
         for entry in std::fs::read_dir(server_dir.join("mods")).map_err(|e| e.to_string())?.flatten() {
             std::fs::copy(entry.path(), out_dir.join("mods").join(entry.file_name())).map_err(|e| e.to_string())?;
         }
@@ -303,6 +383,12 @@ impl Job {
         self.end(format!("{} ({size} MB) and the mods for Minecraft 1.21.1 with NeoForge {}", zip_path.display(), server::NEOFORGE));
         Ok(())
     }
+}
+
+/// How far a run took a job.
+enum Outcome {
+    Built,
+    Review,
 }
 
 /// A log line without its time, thread and logger: what the mod said.

@@ -5,7 +5,7 @@ const STEPS = {
   server: "Server", survey: "Vermessen", plan: "Planen", works: "Erdbau",
   tracks: "Gleise", signals: "Signale", catenary: "Oberleitung", package: "Packen",
 };
-const STATES = { waiting: "wartet", running: "läuft", done: "fertig", failed: "fehlgeschlagen" };
+const STATES = { waiting: "wartet", running: "läuft", review: "Plan prüfen", done: "fertig", failed: "fehlgeschlagen" };
 const POLL_MS = 3000;
 
 let config = null;
@@ -75,6 +75,7 @@ function formParams() {
     params[key] = key === "name" ? v : Number(v);
   }
   if ("seed" in params && !Number.isInteger(params.seed)) delete params.seed;
+  params.review = $("#order input[name=review]").checked;
   return params;
 }
 
@@ -124,6 +125,7 @@ async function order(event) {
 
 // Open maps by target and job: their element moves into each new rendering of the job, so zoom and position stay.
 const maps = new Map();
+const autoOpened = new Set();
 
 async function openMap(key, id) {
   const preview = await invoke("api", { target, method: "GET", path: `/jobs/${id}/preview.json`, body: null });
@@ -211,9 +213,11 @@ function renderJob(job) {
   node.querySelector(".job-name").textContent = job.params.name;
   node.querySelector(".job-params").textContent = describe(job.params);
   const badge = node.querySelector(".badge");
-  const cancelled = job.state === "failed" && job.error === "cancelled";
-  badge.textContent = cancelled ? "abgebrochen" : STATES[job.state] || job.state;
+  const discarded = job.state === "failed" && job.error === "discarded";
+  const cancelled = job.state === "failed" && (job.error === "cancelled" || discarded);
+  badge.textContent = discarded ? "verworfen" : cancelled ? "abgebrochen" : STATES[job.state] || job.state;
   badge.classList.add(cancelled ? "cancelled" : job.state);
+  if (job.state === "review") node.classList.add("review");
 
   const now = Math.floor(Date.now() / 1000);
   const steps = node.querySelector(".steps");
@@ -238,7 +242,9 @@ function renderJob(job) {
   const started = job.steps[0].started;
   const finished = [...job.steps].reverse().find((s) => s.finished)?.finished;
   let detail = "";
-  if (job.state === "running" && current) {
+  if (job.state === "review") {
+    detail = "Geplant. Der Bau wartet, bis du den Netzplan freigibst.";
+  } else if (job.state === "running" && current) {
     detail = `${STEPS[current.name]}${current.progress ? " " + current.progress + " %" : ""} · seit ${duration(now - started)}`;
   } else if (job.state === "done" && started && finished) {
     detail = `In ${duration(finished - started)} gebaut · ${summary(job)}`;
@@ -258,7 +264,7 @@ function renderJob(job) {
     });
     actions.append(b);
   };
-  if (job.state === "waiting" || job.state === "running") {
+  if (job.state === "waiting" || job.state === "running" || job.state === "review") {
     action("Abbrechen", async () => {
       await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/cancel`, body: null });
       await refresh();
@@ -266,13 +272,48 @@ function renderJob(job) {
   }
   const planned = job.steps.find((s) => s.name === "plan")?.state === "done";
   const key = `${target}/${job.id}`;
+  // A plan to approve opens its map by itself, once: closed again, it stays closed.
+  if (job.state === "review" && !autoOpened.has(key) && !maps.has(key)) {
+    autoOpened.add(key);
+    openMap(key, job.id).then(refresh).catch(() => {});
+  }
+  if (job.state === "review") {
+    const bar = document.createElement("div");
+    bar.className = "review-bar";
+    const question = document.createElement("p");
+    question.textContent = "Passt dieser Netzplan?";
+    const build = document.createElement("button");
+    build.className = "ok";
+    build.textContent = "So bauen";
+    build.addEventListener("click", async () => {
+      build.disabled = true;
+      try {
+        await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/approve`, body: null });
+        maps.delete(key);
+      } catch (e) { node.querySelector(".job-error").textContent = String(e); }
+      await refresh();
+    });
+    const reroll = document.createElement("button");
+    reroll.textContent = "Anderer Seed";
+    reroll.addEventListener("click", async () => {
+      reroll.disabled = true;
+      try {
+        await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/reroll`, body: null });
+        maps.delete(key);
+      } catch (e) { node.querySelector(".job-error").textContent = String(e); }
+      await refresh();
+    });
+    bar.append(question, build, reroll);
+    node.append(bar);
+  }
   if (planned) {
     action(maps.has(key) ? "Karte schließen" : "Karte", async () => {
       if (maps.has(key)) maps.delete(key); else await openMap(key, job.id);
       await refresh();
     });
   }
-  if (maps.has(key)) node.append(maps.get(key).wrap);
+  // The map above the question about it.
+  if (maps.has(key)) node.insertBefore(maps.get(key).wrap, node.querySelector(".review-bar"));
   if (job.state === "done") {
     const save = async (file, name) => {
       const where = await invoke("download", { target, id: job.id, file, name });
@@ -298,7 +339,9 @@ async function refresh() {
     $("#jobs-empty").hidden = jobs.length > 0;
     const running = jobs.filter((j) => j.state === "running").length;
     const waiting = jobs.filter((j) => j.state === "waiting").length;
-    $("#jobs-note").textContent = running || waiting ? `${running} läuft, ${waiting} wartet` : "";
+    const review = jobs.filter((j) => j.state === "review").length;
+    const parts = [running && `${running} läuft`, waiting && `${waiting} wartet`, review && `${review} zur Freigabe`].filter(Boolean);
+    $("#jobs-note").textContent = parts.join(", ");
   } catch (e) {
     $("#jobs-note").textContent = String(e);
   }
@@ -373,7 +416,7 @@ async function saveSettings(event) {
 
 // ---- adding a server -----------------------------------------------------------------------------------------
 
-const INSTALL_URL = "https://raw.githubusercontent.com/Phyroks/arnis/rail-network-generator/railworld/install.sh";
+const INSTALL_URL = "https://raw.githubusercontent.com/Phyroks/railworld/main/railworld/install.sh";
 const IMAGE = "ghcr.io/phyroks/railworld:latest";
 
 function newToken() {

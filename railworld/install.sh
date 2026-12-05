@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the world generator service of Railworld Studio on a Linux server with systemd:
 #
-#   curl -fsSL https://raw.githubusercontent.com/Phyroks/arnis/rail-network-generator/railworld/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Phyroks/railworld/main/railworld/install.sh | sudo sh
 #
 # What it does: installs Java 21 if there is none, fetches railworld and railgen from the release railworld-latest,
 # keeps its jobs and worlds in /var/lib/railworld (owned by a user railworld of its own), and runs it as the systemd
@@ -12,7 +12,7 @@
 #   RAILWORLD_TOKEN     the token (default: kept from an earlier install, else made new)
 #   RAILWORLD_PORT      the port (default 7878)
 #   RAILWORLD_PARALLEL  how many worlds are built at a time (default: 1 per 16 GB of memory)
-#   RAILWORLD_REPO      where the release comes from (default Phyroks/arnis)
+#   RAILWORLD_REPO      where the release comes from (default Phyroks/railworld)
 #   RAILWORLD_TARBALL   a railworld-linux-<arch>.tar.gz on this machine instead of the release (offline installs)
 #
 # The same as arguments, which sudo passes on where it drops variables:
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-REPO=${RAILWORLD_REPO:-Phyroks/arnis}
+REPO=${RAILWORLD_REPO:-Phyroks/railworld}
 PORT=${RAILWORLD_PORT:-7878}
 PREFIX=/opt/railworld
 DATA=/var/lib/railworld

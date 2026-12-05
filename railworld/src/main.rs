@@ -80,6 +80,8 @@ fn run() -> Result<(), String> {
                 }
             }
             unknown(&opts)?;
+            // Nobody to approve a plan on the command line: it builds straight on.
+            params.insert("review".into(), serde_json::Value::Bool(false));
             let (id, dir) = job::create(&root, &serde_json::Value::Object(params))?;
             println!("job {id} in {}", dir.display());
             let result = job::run(&dir, &env);

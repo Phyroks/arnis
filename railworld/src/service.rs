@@ -6,7 +6,9 @@
 //! GET  /jobs                     all jobs, newest first
 //! POST /jobs                     a new job from parameters (JSON); answers its status
 //! GET  /jobs/{id}                a job's status
-//! POST /jobs/{id}/cancel         stops a job, waiting or running
+//! POST /jobs/{id}/cancel         stops a job, waiting, running or waiting for approval
+//! POST /jobs/{id}/approve        builds a job whose plan waited for approval (it was ordered with review)
+//! POST /jobs/{id}/reroll         gives up that plan and orders the same world with another seed ({"seed": n} or random)
 //! GET  /jobs/{id}/world.zip      the finished world
 //! GET  /jobs/{id}/mods.zip       the mods to play it with
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
@@ -244,18 +246,49 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
         (Method::Get, ["jobs", id]) if valid(id) => Reply::Json(200, serde_json::to_value(Status::load(&jobs.join(id)).unwrap()).unwrap()),
         (Method::Post, ["jobs", id, "cancel"]) if valid(id) => {
             let dir = jobs.join(id);
-            let _ = std::fs::write(dir.join(job::CANCEL), "");
-            // A job still waiting is taken out of the queue at once.
-            let mut waiting = queue.waiting.lock().unwrap();
-            if let Some(at) = waiting.iter().position(|w| w == id) {
-                waiting.remove(at);
-                if let Ok(mut status) = Status::load(&dir) {
-                    status.state = State::Failed;
-                    status.error = Some("cancelled".into());
-                    status.save(&dir);
-                }
+            // A job still waiting is taken out of the queue at once; one running stops within seconds.
+            queue.waiting.lock().unwrap().retain(|w| w != id);
+            if let Err(e) = job::discard(&dir, "cancelled") {
+                return error(500, e);
             }
             Reply::Json(200, serde_json::to_value(Status::load(&dir).unwrap()).unwrap())
+        }
+        // The plan is fine: build it.
+        (Method::Post, ["jobs", id, "approve"]) if valid(id) => match job::approve(&jobs.join(id)) {
+            Ok(true) => {
+                queue.waiting.lock().unwrap().push_back(id.to_string());
+                queue.ready.notify_one();
+                Reply::Json(200, serde_json::to_value(Status::load(&jobs.join(id)).unwrap()).unwrap())
+            }
+            Ok(false) => error(409, "the job is not waiting for its plan to be approved"),
+            Err(e) => error(500, e),
+        },
+        // Not this plan: the same world again with another seed (given, or random), planned and shown anew.
+        (Method::Post, ["jobs", id, "reroll"]) if valid(id) => {
+            let dir = jobs.join(id);
+            let old = Status::load(&dir).unwrap();
+            if old.state != State::Review {
+                return error(409, "only a plan waiting for approval can be swapped for another seed");
+            }
+            let mut params = serde_json::to_value(&old.params).unwrap();
+            let seed = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|b| b.get("seed").cloned());
+            match seed {
+                Some(seed) => params["seed"] = seed,
+                None => {
+                    params.as_object_mut().unwrap().remove("seed");
+                }
+            }
+            if let Err(e) = job::discard(&dir, "discarded") {
+                return error(500, e);
+            }
+            match job::create(&env.root, &params) {
+                Ok((new_id, new_dir)) => {
+                    queue.waiting.lock().unwrap().push_back(new_id);
+                    queue.ready.notify_one();
+                    Reply::Json(201, serde_json::to_value(Status::load(&new_dir).unwrap()).unwrap())
+                }
+                Err(e) => error(400, e),
+            }
         }
         (Method::Get, ["jobs", id, file]) if valid(id) => {
             let dir = jobs.join(id);
@@ -266,8 +299,9 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
                 "plan.txt" => Reply::File(dir.join("plan.txt"), "text/plain; charset=utf-8"),
                 // railgen's picture of the plan, there from the plan step on.
                 "preview.json" => {
-                    let path = dir.join("server/world/rail_preview.json");
-                    if path.exists() { Reply::File(path, "application/json") } else { error(404, "the plan is not done yet") }
+                    // In the world, or kept beside the job once its world was given up.
+                    let path = [dir.join("server/world/rail_preview.json"), dir.join("rail_preview.json")].into_iter().find(|p| p.exists());
+                    path.map_or(error(404, "the plan is not done yet"), |p| Reply::File(p, "application/json"))
                 }
                 _ => error(404, "no such file"),
             }
