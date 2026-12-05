@@ -230,6 +230,8 @@ form button.primary { width: 100%; padding: 13px; font-size: 15px; }
 .steps li.failed { color: #ff7b7f; }
 .steps li.failed .fill { width: 100%; background: repeating-linear-gradient(45deg, var(--red) 0 4px, var(--red-dark) 4px 8px); box-shadow: none; }
 .steps li.done { color: var(--text); }
+.steps .took { display: block; margin-top: 3px; font: 400 11px/1.2 var(--font-body, inherit); letter-spacing: 0; text-transform: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.steps li.running .took { color: var(--lamp); }
 
 .job-detail { margin: 8px 0 0; }
 .job-error:empty, .job-detail:empty { display: none; }

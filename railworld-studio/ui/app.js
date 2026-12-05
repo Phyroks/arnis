@@ -240,6 +240,14 @@ function renderJob(job) {
     fill.style.width = percent + "%";
     bar.append(fill);
     li.append(bar, STEPS[step.name] || step.name);
+    // How long it took, or runs so far.
+    const end = step.state === "running" ? now : step.finished;
+    if (step.started && end && step.state !== "waiting") {
+      const took = document.createElement("span");
+      took.className = "took";
+      took.textContent = duration(Math.max(0, end - step.started));
+      li.append(took);
+    }
     li.title = step.detail || "";
     steps.append(li);
     if (step.state === "running" || step.state === "failed") current = step;
@@ -253,7 +261,8 @@ function renderJob(job) {
   } else if (job.state === "review") {
     detail = "Geplant. Der Bau wartet, bis du den Netzplan freigibst.";
   } else if (job.state === "running" && current) {
-    detail = `${STEPS[current.name]}${current.progress ? " " + current.progress + " %" : ""} · seit ${duration(now - started)}`;
+    const since = current.started ? ` seit ${duration(now - current.started)}` : "";
+    detail = `${STEPS[current.name]}${current.progress ? " " + current.progress + " %" : ""}${since} · Auftrag läuft seit ${duration(now - started)}`;
   } else if (job.state === "done" && started && finished) {
     detail = `In ${duration(finished - started)} gebaut · ${summary(job)}`;
   }
