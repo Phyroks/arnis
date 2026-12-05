@@ -14,6 +14,23 @@ Gleise und Weichen, Signale und Oberleitung. Heraus kommt eine fertige Welt zum 
 
 <img src="assets/railworld/app.png" width="100%" alt="Railworld Studio: ein Netzplan wartet auf Freigabe">
 
+## So sieht es aus
+
+Aus der Welt „Ranzberg“ (32,8 × 32,8 km, 48 Bahnhöfe), so wie Railworld sie gebaut hat, mit dem Shader BSL.
+
+<img src="assets/railworld/gallery/ranzberg-2.jpg" width="100%" alt="Schnellfahrstrecke auf einem Talviadukt mit Oberleitung, Ks-Signal und Kilometertafel">
+
+<table>
+  <tr>
+    <td><img src="assets/railworld/gallery/ranzberg-1.jpg" alt="Brücke über eine Schlucht"></td>
+    <td><img src="assets/railworld/gallery/ranzberg-3.jpg" alt="Viadukt über ein Tal mit Fluss"></td>
+  </tr>
+  <tr>
+    <td><img src="assets/railworld/gallery/ranzberg-4.jpg" alt="Langes Viadukt am Hang"></td>
+    <td><img src="assets/railworld/gallery/ranzberg-5.jpg" alt="Zweigleisige Strecke im Einschnitt zwischen Kirschbäumen"></td>
+  </tr>
+</table>
+
 ## Railworld Studio herunterladen
 
 Unter [Releases](https://github.com/Phyroks/railworld/releases/tag/railworld-studio-latest): `.dmg` für macOS
