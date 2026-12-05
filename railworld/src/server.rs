@@ -15,7 +15,7 @@ const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Ca
 /// The NeoForge server installed in `cache`, installed there first if it is not yet.
 pub fn install(cache: &Path, java: &str, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     let dir = cache.join(format!("neoforge-{NEOFORGE}"));
-    if dir.join("run.sh").exists() {
+    if dir.join("run.sh").exists() || dir.join("run.bat").exists() {
         return Ok(dir);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -34,7 +34,7 @@ pub fn install(cache: &Path, java: &str, log: &mut dyn FnMut(&str)) -> Result<Pa
         .status()
         .map_err(|e| format!("{java}: {e}"))?;
     let _ = std::fs::remove_file(&installer);
-    if !status.success() || !dir.join("run.sh").exists() {
+    if !status.success() || !(dir.join("run.sh").exists() || dir.join("run.bat").exists()) {
         return Err(format!("the NeoForge installer failed ({status})"));
     }
     Ok(dir)
@@ -108,9 +108,28 @@ fn link(from: &Path, to: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(from, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Windows lets only some users make links: where it does not, the libraries are copied (a few hundred MB).
 #[cfg(windows)]
 fn link(from: &Path, to: &Path) -> Result<(), String> {
-    std::os::windows::fs::symlink_dir(from, to).map_err(|e| format!("{}: {e}", to.display()))
+    if std::os::windows::fs::symlink_dir(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_dir(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+#[cfg(windows)]
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn free_port() -> Result<u16, String> {
@@ -135,12 +154,15 @@ impl Server {
         let log = dir.join("server.log");
         let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
         let err = out.try_clone().map_err(|e| e.to_string())?;
-        // run.sh only adds the arguments files to java; calling java directly works the same on every system.
-        let args = std::fs::read_to_string(dir.join("run.sh")).map_err(|e| e.to_string())?;
+        // run.sh and run.bat only add the arguments file to java; calling java directly works the same on every
+        // system, with Windows' own file (its class path is separated differently).
+        let (script, suffix) = if cfg!(windows) { ("run.bat", "win_args.txt") } else { ("run.sh", "unix_args.txt") };
+        let args = std::fs::read_to_string(dir.join(script)).map_err(|e| format!("{script}: {e}"))?;
         let unix_args = args
             .split_whitespace()
-            .find(|a| a.starts_with("@libraries/") && a.ends_with("unix_args.txt"))
-            .ok_or("run.sh names no arguments file")?
+            .find(|a| a.starts_with("@libraries/") && a.ends_with(suffix))
+            .ok_or(format!("{script} names no arguments file"))?
+            .trim_end_matches('%')
             .to_string();
         let child = Command::new(java)
             .args(["@user_jvm_args.txt", &unix_args, "nogui"])

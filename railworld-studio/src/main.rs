@@ -43,14 +43,22 @@ struct Config {
     remotes: Vec<Remote>,
 }
 
+/// One of the programs the app runs: in an installed app beside its own executable, where the bundle puts them;
+/// in development the one built in the repository.
+fn program(name: &str) -> String {
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let bundled = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(format!("{name}{exe}"))));
+    match bundled.filter(|p| p.exists()) {
+        Some(path) => path.to_string_lossy().into(),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../{name}/target/release/{name}{exe}")).to_string_lossy().into(),
+    }
+}
+
 impl Default for Local {
     fn default() -> Local {
-        // In development the programs built beside this app.
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let exe = if cfg!(windows) { ".exe" } else { "" };
         Local {
-            railworld: repo.join(format!("railworld/target/release/railworld{exe}")).to_string_lossy().into(),
-            railgen: repo.join(format!("railgen/target/release/railgen{exe}")).to_string_lossy().into(),
+            railworld: program("railworld"),
+            railgen: program("railgen"),
             mods: String::new(),
             java: "java".into(),
             root: String::new(),
@@ -129,7 +137,13 @@ async fn local_start(app: State<'_, App>) -> Result<(), String> {
     if agent().get(&format!("{url}/health")).call().is_ok() {
         return Ok(());
     }
-    let local = app.config().local;
+    let mut local = app.config().local;
+    // A path saved by another install (or a moved repository) gives way to the programs this app brought along.
+    for (path, name) in [(&mut local.railworld, "railworld"), (&mut local.railgen, "railgen")] {
+        if !std::path::Path::new(path.as_str()).exists() {
+            *path = program(name);
+        }
+    }
     if local.mods.is_empty() {
         return Err("Im Einstellungsdialog fehlt noch der Mods-Ordner.".into());
     }

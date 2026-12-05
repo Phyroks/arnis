@@ -24,7 +24,16 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Minecraft-Welten mit Bahnnetz auf Knopfdruck",
+    "longDescription": "Railworld Studio bestellt Minecraft-Welten mit realistischem Bahnnetz bei railworld, auf diesem Rechner oder auf eigenen Servern, zeigt den Netzplan zur Freigabe und speichert die fertige Welt.",
+    "copyright": "Railworld",
+    "externalBin": ["binaries/railworld", "binaries/railgen"],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
