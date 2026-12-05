@@ -9,6 +9,7 @@ mod mods;
 mod pack;
 mod server;
 mod service;
+mod strips;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

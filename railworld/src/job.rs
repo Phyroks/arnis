@@ -1,7 +1,7 @@
 //! One world to generate: its parameters, the steps it goes through and its status, kept in `job.json` in its
 //! folder so that whoever started it (the command line, later the app) can follow it.
 
-use crate::{datapack, server};
+use crate::{datapack, server, strips};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -300,16 +300,89 @@ impl Job {
     /// Takes a server log line of the mods' progress: its first percentage is the step's progress (a later one may be
     /// the memory in use).
     fn line(&mut self, line: &str) {
-        let progress = ["terrain survey", "rail works", "arnis import", "overhead line"].iter().any(|k| line.contains(k));
-        let Some(at) = line.find('%').filter(|_| progress) else { return };
-        let digits: String = line[..at].trim_end().chars().rev().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(percent) = digits.chars().rev().collect::<String>().parse::<u32>() {
-            let step = &mut self.status.steps[self.step];
-            if percent <= 100 && step.progress != Some(percent) {
-                step.progress = Some(percent);
-                self.status.save(&self.dir);
+        if let Some(percent) = percent(line) {
+            self.progress(percent);
+        }
+    }
+
+    fn progress(&mut self, percent: u32) {
+        let step = &mut self.status.steps[self.step];
+        if step.progress != Some(percent) {
+            step.progress = Some(percent);
+            self.status.save(&self.dir);
+        }
+    }
+
+    /// Starts the job's server again on its world, as it was set up, and waits until it is up.
+    fn restart(&mut self, env: &Env, dir: &Path) -> Result<server::Server, String> {
+        let installed = server::install(&env.root.join("cache"), &env.java, &mut |_| {})?;
+        let p = &self.status.params;
+        let ports = server::prepare(&server::Setup {
+            installed: &installed,
+            dir,
+            seed: p.seed,
+            memory_gb: memory_for(p.memory_gb, env.parallel),
+            mods: &env.mods,
+        })?;
+        let mut srv = server::Server::start(dir, &env.java, &ports, self.dir.join(CANCEL))?;
+        self.wait(&mut srv, "Done (", 1)?;
+        Ok(srv)
+    }
+
+    /// Builds the works in strips, a server for each on a copy of the world (the job's own server stopped
+    /// meanwhile), and takes each strip's regions back into the world.
+    fn strips(&mut self, env: &Env, strips: &[strips::Strip], world: &Path) -> Result<(), String> {
+        let p = self.status.params.clone();
+        let installed = server::install(&env.root.join("cache"), &env.java, &mut |_| {})?;
+        let memory = (memory_for(p.memory_gb, env.parallel) / strips.len() as u32).max(3);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Option<u32>, String>)>();
+        let mut threads = Vec::new();
+        for (k, strip) in strips.iter().enumerate() {
+            let dir = self.dir.join(format!("strip{k}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            strips::copy_world(world, &dir.join("world"))?;
+            let ports = server::prepare(&server::Setup { installed: &installed, dir: &dir, seed: p.seed, memory_gb: memory, mods: &env.mods })?;
+            let (java, cancel, file, tx) = (env.java.clone(), self.dir.join(CANCEL), strip.file.clone(), tx.clone());
+            threads.push(std::thread::spawn(move || {
+                let result = strip_server(&dir, &java, &ports, cancel, &file, &mut |percent| {
+                    let _ = tx.send((k, Ok(Some(percent))));
+                });
+                let _ = tx.send((k, result.map(|_| None)));
+            }));
+        }
+        drop(tx);
+        let mut percents = vec![0u64; strips.len()];
+        let all = strips.iter().map(|s| s.ops as u64).sum::<u64>().max(1);
+        let mut failed: Option<String> = None;
+        // Ends when every strip's thread has ended.
+        for (k, message) in rx {
+            match message {
+                Ok(percent) => {
+                    percents[k] = percent.unwrap_or(100) as u64;
+                    let done: u64 = percents.iter().zip(strips).map(|(p, s)| p * s.ops as u64).sum();
+                    self.progress((done / all) as u32);
+                }
+                Err(e) if failed.is_none() => {
+                    // Cancelled by whoever ordered the job, or one strip failed and the others are stopped too.
+                    failed = Some(if self.dir.join(CANCEL).exists() { "cancelled".into() } else { format!("strip {}: {e}", k + 1) });
+                    let _ = std::fs::write(self.dir.join(CANCEL), "");
+                }
+                Err(_) => {}
             }
         }
+        for thread in threads {
+            let _ = thread.join();
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        for (k, strip) in strips.iter().enumerate() {
+            let dir = self.dir.join(format!("strip{k}"));
+            strips::take_back(strip, &dir.join("world"), world)?;
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_file(world.join(&strip.file));
+        }
+        Ok(())
     }
 
     /// Waits for `marker` in the server's log, the job's progress following the log meanwhile.
@@ -359,7 +432,7 @@ impl Job {
                 return Ok(Outcome::Review);
             }
         }
-        self.build(&mut srv)?;
+        let srv = self.build(env, srv, &server_dir, &world)?;
         self.package(srv, &server_dir, &world)?;
         Ok(Outcome::Built)
     }
@@ -395,9 +468,28 @@ impl Job {
 
     /// Builds the planned network: earthworks, tracks, signals, overhead line. The works step may have begun already
     /// (with the server's start after an approved plan).
-    fn build(&mut self, srv: &mut server::Server) -> Result<(), String> {
+    fn build(&mut self, env: &Env, mut srv: server::Server, server_dir: &Path, world: &Path) -> Result<server::Server, String> {
+        if self.status.steps[self.step].name != "works" {
+            self.begin("works");
+        }
+        match strips::split(world, strips::count(env.parallel))? {
+            Some(strips) => {
+                srv.stop(&mut |_| {})?;
+                self.strips(env, &strips, world)?;
+                srv = self.restart(env, server_dir)?;
+                // The works near the seams once more, now that both sides stand.
+                srv.command(&format!("cor works {}", strips::SEAMS))?;
+                self.wait(&mut srv, "Rail works done", 2)?;
+                let ops: usize = strips.iter().map(|s| s.ops).sum();
+                self.end(format!("Rail works done: {ops} operations in {} strips side by side", strips.len()));
+            }
+            None => {
+                srv.command("cor works")?;
+                let done = self.wait(&mut srv, "Rail works done", 12)?;
+                self.end(done);
+            }
+        }
         for (step, command, marker, hours) in [
-            ("works", "cor works", "Rail works done", 12),
             ("tracks", "cor import arnis", "connections laid", 6),
             ("signals", "cmr signals arnis", "announcing the next", 6),
             ("catenary", "cor catenary", "Overhead line done", 6),
@@ -406,14 +498,14 @@ impl Job {
                 self.begin(step);
             }
             srv.command(command)?;
-            let done = self.wait(srv, marker, hours)?;
+            let done = self.wait(&mut srv, marker, hours)?;
             self.end(done);
             if step == "tracks" {
                 // Create joins the laid track into its graph over the next ticks; signals need it there.
                 std::thread::sleep(Duration::from_secs(30));
             }
         }
-        Ok(())
+        Ok(srv)
     }
 
     /// Stops the server and puts the world and the mods into zips.
@@ -450,4 +542,27 @@ fn message(line: &str) -> String {
         Some(at) => line[at + 3..].to_string(),
         None => line.to_string(),
     }
+}
+
+/// The percentage in a server log line of the mods' progress: its first one (a later one may be the memory in use).
+fn percent(line: &str) -> Option<u32> {
+    if !["terrain survey", "rail works", "arnis import", "overhead line"].iter().any(|k| line.contains(k)) {
+        return None;
+    }
+    let at = line.find('%')?;
+    let digits: String = line[..at].trim_end().chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+    digits.chars().rev().collect::<String>().parse::<u32>().ok().filter(|p| *p <= 100)
+}
+
+/// A strip's server: started on its copy of the world, its works built, saved and stopped.
+fn strip_server(dir: &Path, java: &str, ports: &server::Ports, cancel: PathBuf, file: &str, progress: &mut dyn FnMut(u32)) -> Result<(), String> {
+    let mut srv = server::Server::start(dir, java, ports, cancel)?;
+    srv.wait_for("Done (", Duration::from_secs(3600), &mut |_| {})?;
+    srv.command(&format!("cor works {file}"))?;
+    srv.wait_for("Rail works done", Duration::from_secs(12 * 3600), &mut |l| {
+        if let Some(p) = percent(l) {
+            progress(p);
+        }
+    })?;
+    srv.stop(&mut |_| {})
 }
