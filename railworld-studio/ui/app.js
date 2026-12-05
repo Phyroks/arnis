@@ -203,12 +203,16 @@ async function showFetches() {
     }
     // The rows already there are changed in place, so the bar glides on instead of starting over each time.
     const rows = mine.map(([key, f]) => {
-      const fresh = fetchRow(f, progress[key]);
+      const fresh = fetchRow(f, progress[key], key);
       fresh.dataset.key = key;
       const old = [...line.children].find((r) => r.dataset.key === key);
       if (!old) return fresh;
       old.className = fresh.className;
       old.querySelector(".fetch-state").textContent = fresh.querySelector(".fetch-state").textContent;
+      // The cancel button stays as it is (it may say it is stopping) while the download runs, and goes after.
+      const button = old.querySelector(".fetch-cancel");
+      if (button && !fresh.querySelector(".fetch-cancel")) button.remove();
+      if (!button && fresh.querySelector(".fetch-cancel")) old.querySelector(".fetch-side").append(fresh.querySelector(".fetch-cancel"));
       old.querySelector(".bar").className = fresh.querySelector(".bar").className;
       old.querySelector(".fill").style.width = fresh.querySelector(".fill").style.width;
       old.querySelector(".fetch-meta").textContent = fresh.querySelector(".fetch-meta").textContent;
@@ -232,7 +236,7 @@ setInterval(() => fetches.size && showFetches(), 500);
  * One download as a card of its own: its name and state, a bar like the steps' (yellow while it loads, green once
  * saved, red when it broke off), and below it how much, how fast and how long still.
  */
-function fetchRow(f, p) {
+function fetchRow(f, p, key) {
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -251,10 +255,24 @@ function fetchRow(f, p) {
     f.at = now;
     f.bytes = p[0];
   }
-  const state = f.failed ? "failed" : f.until ? "done" : loading ? "running" : "waiting";
+  const state = f.cancelled ? "cancelled" : f.failed ? "failed" : f.until ? "done" : loading ? "running" : "waiting";
   const row = el("div", `fetch ${state}`);
   const head = el("div", "fetch-head");
-  head.append(el("span", "fetch-label", f.label), el("span", "fetch-state", { failed: "abgebrochen", done: "gespeichert", running: "lädt", waiting: "wird vorbereitet" }[state]));
+  const words = { cancelled: "abgebrochen", failed: "fehlgeschlagen", done: "gespeichert", running: "lädt", waiting: "wird vorbereitet" };
+  const side = el("span", "fetch-side");
+  side.append(el("span", "fetch-state", words[state]));
+  if (state === "running" || state === "waiting") {
+    const stop = el("button", "fetch-cancel ghost", "Abbrechen");
+    stop.type = "button";
+    stop.title = "Download abbrechen";
+    stop.addEventListener("click", async () => {
+      stop.disabled = true;
+      stop.textContent = "bricht ab …";
+      await invoke("cancel_download", { key });
+    });
+    side.append(stop);
+  }
+  head.append(el("span", "fetch-label", f.label), side);
   const bar = el("div", "bar");
   const fill = el("div", "fill");
   const share = loading && p[1] ? p[0] / p[1] : null;
@@ -491,7 +509,9 @@ function renderJob(job) {
         if (where) fetches.set(key, { job: job.id, label, text: where, until: Date.now() + 120000 });
         else fetches.delete(key);
       } catch (e) {
-        fetches.set(key, { job: job.id, label, text: String(e), failed: true, until: Date.now() + 300000 });
+        // Stopped by hand: no failure, it goes again after a while.
+        if (String(e) === "abgebrochen") fetches.set(key, { job: job.id, label, text: "Nichts gespeichert.", cancelled: true, until: Date.now() + 15000 });
+        else fetches.set(key, { job: job.id, label, text: String(e), failed: true, until: Date.now() + 300000 });
       }
       showFetches();
     };

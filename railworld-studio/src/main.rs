@@ -243,6 +243,9 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
         let mut buf = vec![0u8; 1 << 20];
         let mut got: u64 = 0;
         loop {
+            if CANCELLED.lock().unwrap().remove(&key) {
+                return Err(CANCELLED_TEXT.to_string());
+            }
             let n = reader.read(&mut buf).map_err(|e| format!("Download abgebrochen nach {} MB: {e}", got >> 20))?;
             if n == 0 {
                 break;
@@ -261,6 +264,8 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
         std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))
     })();
     DOWNLOADS.lock().unwrap().remove(&key);
+    // A stop asked for after the last block was read is too late, and must not stop the next download of the file.
+    CANCELLED.lock().unwrap().remove(&key);
     if let Err(e) = result {
         let _ = std::fs::remove_file(&part);
         return Err(e);
@@ -270,6 +275,18 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
 
 /// Downloads under way, by target/job/file: bytes so far and the whole, where the server told it.
 static DOWNLOADS: Mutex<std::collections::BTreeMap<String, (u64, Option<u64>)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Downloads asked to stop, by the same keys: the next block read ends them, and their file beside goes.
+static CANCELLED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+/// What a download stopped by hand ends with; the app tells it from a failure by it.
+const CANCELLED_TEXT: &str = "abgebrochen";
+
+/// Stops a download under way (target/job/file). One still waiting for the server to pack its file stops as soon as
+/// the first data come.
+#[tauri::command]
+fn cancel_download(key: String) {
+    CANCELLED.lock().unwrap().insert(key);
+}
 
 /// How far the downloads under way are, for the app to show while they run.
 #[tauri::command]
@@ -436,7 +453,7 @@ fn main() {
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, downloads, pick, sync_mods, probe, about, latest_release, open_url])
+        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, downloads, cancel_download, pick, sync_mods, probe, about, latest_release, open_url])
         .build(tauri::generate_context!())
         .expect("Railworld Studio could not start")
         .run(|handle, event| {
