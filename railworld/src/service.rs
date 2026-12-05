@@ -82,9 +82,19 @@ pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, ex
     }
     let server = Server::http(address).map_err(|e| format!("{address}: {e}"))?;
     println!("railworld serves on http://{address}, {parallel} job(s) at a time, jobs in {}", env.root.join("jobs").display());
-    for mut request in server.incoming_requests() {
+    // Each request on a thread of its own: a world or a pack of a few GB takes minutes to send, and every other request
+    // (the app asks for the jobs every few seconds) waited for it, so the server looked unreachable meanwhile.
+    for request in server.incoming_requests() {
+        let (env, queue, token) = (env.clone(), queue.clone(), token.clone());
+        std::thread::spawn(move || answer(request, &env, &queue, token.as_deref()));
+    }
+    Ok(())
+}
+
+fn answer(mut request: Request, env: &Env, queue: &Queue, token: Option<&str>) {
+    {
         // Parameters are small; only a mod's jar, sent with the token, may be large.
-        let authorized = authorized(&request, token.as_deref());
+        let authorized = authorized(&request, token);
         let upload = authorized && *request.method() == Method::Put && request.url().starts_with("/mods/");
         let limit = if upload { MOD_MAX } else { 64 * 1024 };
         let mut body = Vec::new();
@@ -94,7 +104,7 @@ pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, ex
         } else if body.len() as u64 > limit {
             error(413, "too large")
         } else {
-            handle(&request, &body, &env, &queue)
+            handle(&request, &body, env, queue)
         };
         let _ = match reply {
             Reply::Json(code, body) => request.respond(with_headers(Response::from_string(body.to_string()).with_status_code(code), "application/json")),
@@ -109,7 +119,6 @@ pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, ex
             Reply::Empty => request.respond(with_headers(Response::empty(204), "text/plain")),
         };
     }
-    Ok(())
 }
 
 /// Jobs left waiting when the service last stopped wait again; those it stopped in the middle failed.

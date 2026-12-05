@@ -221,12 +221,52 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
         return Ok(None);
     };
     let (url, token) = app.target(&target)?;
-    let mut req = request("GET", &format!("{url}/jobs/{id}/{file}"), &token);
-    req = req.timeout(Duration::from_secs(3600));
+    // A pack or a world of some GB: the server may first make it, and a proxy before it may hold the stream a while,
+    // longer than the half minute other requests wait for a reply.
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(600)).build();
+    let mut req = agent.request("GET", &format!("{url}/jobs/{id}/{file}"));
+    if let Some(token) = &token {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
     let response = req.call().map_err(failure)?;
-    let mut out = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    std::io::copy(&mut response.into_reader(), &mut out).map_err(|e| e.to_string())?;
+    let expected: Option<u64> = response.header("Content-Length").and_then(|v| v.parse().ok());
+    // Into a file beside it first: a download broken off leaves no half file under the name asked for, which a
+    // launcher would take for the pack and refuse.
+    let part = path.with_extension(format!("{}.part", path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
+    let result = (|| {
+        let mut out = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let got = std::io::copy(&mut response.into_reader(), &mut out).map_err(|e| format!("Download abgebrochen: {e}"))?;
+        out.sync_all().map_err(|e| e.to_string())?;
+        if expected.is_some_and(|n| n != got) {
+            return Err(format!("Download unvollständig: {got} von {} Bytes", expected.unwrap()));
+        }
+        if file.ends_with(".zip") || file.ends_with(".mrpack") {
+            check_zip(&part)?;
+        }
+        std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
     Ok(Some(path.to_string_lossy().into()))
+}
+
+/// Whether a downloaded zip is whole: its end record (the last 22 bytes and up to 64 KB of comment) is there. A
+/// stream cut short without its length known ends without it.
+fn check_zip(path: &std::path::Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let tail = len.min(22 + 65_535);
+    f.seek(SeekFrom::Start(len - tail)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; tail as usize];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    if buf.windows(4).any(|w| w == [0x50, 0x4b, 0x05, 0x06]) {
+        Ok(())
+    } else {
+        Err(format!("Download unvollständig: nach {} MB brach die Verbindung ab, bitte noch einmal laden", len / (1 << 20)))
+    }
 }
 
 /// The same hash railworld gives its mods: FNV-1a over the bytes, a check of sameness.
