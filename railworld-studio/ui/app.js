@@ -499,6 +499,7 @@ async function saveSettings(event) {
 
 const INSTALL_URL = "https://raw.githubusercontent.com/Phyroks/railworld/main/railworld/install.sh";
 const IMAGE = "ghcr.io/phyroks/railworld:latest";
+const DOCKER_UPDATE_URL = "https://raw.githubusercontent.com/Phyroks/railworld/main/railworld/docker/update.sh";
 
 function newToken() {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
@@ -600,14 +601,10 @@ function checkServerVersion(health) {
         commands: [],
       };
     } else {
-      const token = remote?.token || "<token>";
       serverNotice = {
         title: `„${target}“ läuft mit einer älteren railworld (Stand ${dateOf(built)}, die App bringt ${dateOf(about.service_built)} mit)`,
-        text: "Auf dem Server den Befehl ausführen, mit dem er eingerichtet wurde. Token und Welten bleiben erhalten.",
-        commands: [
-          `curl -fsSL ${INSTALL_URL} | sudo sh`,
-          `docker pull ${IMAGE} && docker rm -f railworld && docker run -d --name railworld --restart unless-stopped -p 7878:7878 -e RAILWORLD_TOKEN=${token} -v railworld:/data ${IMAGE}`,
-        ],
+        text: "Auf dem Server ausführen: der erste Befehl, wenn er mit dem Install-Script eingerichtet wurde, der zweite bei Docker (er übernimmt Port, Token und Volume vom laufenden Container). Welten bleiben erhalten.",
+        commands: [`curl -fsSL ${INSTALL_URL} | sudo sh`, `curl -fsSL ${DOCKER_UPDATE_URL} | sh`],
       };
     }
   } else if (built > about.service_built + 60 && target !== "local") {
