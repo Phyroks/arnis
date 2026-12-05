@@ -210,7 +210,8 @@ function renderJob(job) {
   let current = null;
   for (const step of job.steps) {
     const li = document.createElement("li");
-    li.className = step.state;
+    // A cancel is no error: the step it stopped at stays grey.
+    li.className = cancelled && step.state === "failed" ? "waiting" : step.state;
     const bar = document.createElement("div");
     bar.className = "bar";
     const fill = document.createElement("div");
