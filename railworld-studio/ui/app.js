@@ -173,6 +173,8 @@ const LABELS = { "world.zip": "Welt", "mods.zip": "Mods", "modpack.mrpack": "Mod
  * drawn anew every few seconds.
  */
 const fetches = new Map();
+/** The element that shows a job's downloads, by job id, kept across the card's redrawing. */
+const fetchLines = new Map();
 
 /** Shows every download under its job's card, with how far it is while it runs. */
 async function showFetches() {
@@ -193,24 +195,80 @@ async function showFetches() {
       continue;
     }
     if (!line) {
-      line = document.createElement("div");
+      // The same element into the card drawn anew, its bars where they were.
+      line = fetchLines.get(card.dataset.id) || document.createElement("div");
       line.className = "job-fetch";
+      fetchLines.set(card.dataset.id, line);
       card.querySelector(".job-detail").after(line);
     }
-    line.replaceChildren(
-      ...mine.map(([key, f]) => {
-        const p = progress[key];
-        const row = document.createElement("div");
-        row.className = f.failed ? "failed" : "";
-        const mb = (n) => Math.round(n / 1048576).toLocaleString("de-DE");
-        const text = p && !f.until ? `lädt: ${mb(p[0])}${p[1] ? ` von ${mb(p[1])}` : ""} MB` : f.text;
-        row.textContent = `${f.label} ${text}`;
-        return row;
-      }),
-    );
+    // The rows already there are changed in place, so the bar glides on instead of starting over each time.
+    const rows = mine.map(([key, f]) => {
+      const fresh = fetchRow(f, progress[key]);
+      fresh.dataset.key = key;
+      const old = [...line.children].find((r) => r.dataset.key === key);
+      if (!old) return fresh;
+      old.className = fresh.className;
+      old.querySelector(".fetch-state").textContent = fresh.querySelector(".fetch-state").textContent;
+      old.querySelector(".bar").className = fresh.querySelector(".bar").className;
+      old.querySelector(".fill").style.width = fresh.querySelector(".fill").style.width;
+      old.querySelector(".fetch-meta").textContent = fresh.querySelector(".fetch-meta").textContent;
+      return old;
+    });
+    line.replaceChildren(...rows);
   }
 }
-setInterval(() => fetches.size && showFetches(), 1000);
+setInterval(() => fetches.size && showFetches(), 500);
+
+/**
+ * One download as a card of its own: its name and state, a bar like the steps' (yellow while it loads, green once
+ * saved, red when it broke off), and below it how much, how fast and how long still.
+ */
+function fetchRow(f, p) {
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const mb = (n) => (n / 1048576).toLocaleString("de-DE", { maximumFractionDigits: n < 10485760 ? 1 : 0 });
+  const loading = p && !f.until;
+  if (loading) {
+    // Speed over the last seconds, evened out so the time left does not jump about.
+    const now = performance.now();
+    if (f.at && now > f.at) {
+      const rate = ((p[0] - f.bytes) / (now - f.at)) * 1000;
+      f.rate = f.rate ? f.rate * 0.8 + rate * 0.2 : rate;
+    }
+    f.at = now;
+    f.bytes = p[0];
+  }
+  const state = f.failed ? "failed" : f.until ? "done" : loading ? "running" : "waiting";
+  const row = el("div", `fetch ${state}`);
+  const head = el("div", "fetch-head");
+  head.append(el("span", "fetch-label", f.label), el("span", "fetch-state", { failed: "abgebrochen", done: "gespeichert", running: "lädt", waiting: "wird vorbereitet" }[state]));
+  const bar = el("div", "bar");
+  const fill = el("div", "fill");
+  const share = loading && p[1] ? p[0] / p[1] : null;
+  fill.style.width = state === "done" || state === "failed" ? "100%" : share !== null ? `${Math.max(2, share * 100)}%` : "100%";
+  if (state === "waiting" || (loading && share === null)) bar.classList.add("unknown");
+  bar.append(fill);
+  let meta = "";
+  if (loading) {
+    const parts = [p[1] ? `${mb(p[0])} / ${mb(p[1])} MB` : `${mb(p[0])} MB`];
+    if (share !== null) parts.unshift(`${Math.floor(share * 100)} %`);
+    if (f.rate > 0) {
+      parts.push(`${mb(f.rate)} MB/s`);
+      if (p[1]) parts.push(`noch ${duration(Math.max(1, Math.round((p[1] - p[0]) / f.rate)))}`);
+    }
+    meta = parts.join(" · ");
+  } else if (state === "waiting") {
+    meta = "Der Server packt die Datei, das dauert bei einer großen Welt eine Minute.";
+  } else {
+    meta = f.text;
+  }
+  row.append(head, bar, el("div", "fetch-meta", meta));
+  return row;
+}
 
 function duration(seconds) {
   if (seconds < 60) return `${seconds} s`;
@@ -421,7 +479,7 @@ function renderJob(job) {
       showFetches();
       try {
         const where = await invoke("download", { target, id: job.id, file, name });
-        if (where) fetches.set(key, { job: job.id, label, text: `gespeichert unter ${where}`, until: Date.now() + 120000 });
+        if (where) fetches.set(key, { job: job.id, label, text: where, until: Date.now() + 120000 });
         else fetches.delete(key);
       } catch (e) {
         fetches.set(key, { job: job.id, label, text: String(e), failed: true, until: Date.now() + 300000 });
