@@ -108,10 +108,9 @@ const ARCH_RING: &str = "minecraft:polished_andesite";
 const TUBE: &str ="minecraft:light_gray_concrete";
 const PORTAL_STONE: &str = "minecraft:smooth_sandstone";
 const WALKWAY: &str = "minecraft:smooth_stone";
-/// Slab track (Feste Fahrbahn): concrete under the sleepers and between the tracks, out this far
-/// beside the outer track's middle; the walkway beyond stays ballast.
+/// Slab track (Feste Fahrbahn) of a high-speed line: concrete over its whole bed, under the
+/// sleepers, between the tracks and out to the walkways and shoulders, in its stations too.
 const SLAB_TRACK: &str = "minecraft:smooth_stone";
-const SLAB_OUT: f64 = 1.5;
 /// Length from which a tunnel is a concrete tube.
 const CONCRETE_TUNNEL: usize = 300;
 
@@ -394,6 +393,10 @@ pub struct Works {
     rooms: Vec<Op>,
     /// The columns of station tracks' ballast, with the rail's height.
     ballasted: HashMap<(i32, i32), i32>,
+    /// While set, station tracks lie on slab track, as a high-speed line's stations do.
+    pub slab: bool,
+    /// The columns of such stations' slab, kept when their tracks are ballasted again.
+    slabbed: std::collections::HashSet<(i32, i32)>,
 }
 
 impl Works {
@@ -482,16 +485,21 @@ impl Works {
         more.dedup();
         for (x, z, rail) in more {
             self.ballasted.insert((x, z), rail);
+            // Between tracks of slab track, slab track too: the nearest ballasted column tells.
+            let slab = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| self.slabbed.contains(&(x + dx, z + dz)));
+            if slab {
+                self.slabbed.insert((x, z));
+            }
             self.set(x, z, rail - 2, rail - 2, STONE);
-            self.set(x, z, rail - 1, rail - 1, GRAVEL);
+            self.set(x, z, rail - 1, rail - 1, if slab { SLAB_TRACK } else { GRAVEL });
         }
     }
 
     /// The column next to a bed: its ballast falls away a block there, on an embankment its shoulder, in a cutting
     /// the ditch along its foot.
-    fn shoulder(&mut self, x: i32, z: i32, rail: i32) {
-        self.fill(x, z, rail - 2, STONE, GRAVEL, FILL_DEPTH);
-        self.cut(x, z, rail - 1, Some(GRAVEL));
+    fn shoulder(&mut self, x: i32, z: i32, rail: i32, top: &str) {
+        self.fill(x, z, rail - 2, STONE, top, FILL_DEPTH);
+        self.cut(x, z, rail - 1, Some(top));
     }
 
     pub fn len(&self) -> usize {
@@ -537,8 +545,12 @@ pub fn ballast(w: &mut Works, pts: &[[f64; 3]]) {
                     let near = V2::new(x as f64, z as f64).sub(p).len() <= BALLAST;
                     if near && done.insert((x, z)) {
                         w.ballasted.insert((x, z), rail);
+                        if w.slab {
+                            w.slabbed.insert((x, z));
+                        }
+                        let top = if w.slabbed.contains(&(x, z)) { SLAB_TRACK } else { GRAVEL };
                         w.set(x, z, rail - 2, rail - 2, STONE);
-                        w.set(x, z, rail - 1, rail - 1, GRAVEL);
+                        w.set(x, z, rail - 1, rail - 1, top);
                     }
                 }
             }
@@ -659,13 +671,14 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                     Some(_) if off > bed + WALK => continue,
                     _ => {}
                 }
+                // Slab track has no ballast anywhere: its whole bed, walkways and shoulders are of smooth stone.
                 if off <= bed + WALK {
                     w.bed(x, z, rail);
-                    if slab && off <= TRACK_SPACING / 2.0 + SLAB_OUT {
+                    if slab {
                         w.set(x, z, rail - 1, rail - 1, SLAB_TRACK);
                     }
                 } else if off <= bed + WALK + SHOULDER {
-                    w.shoulder(x, z, rail);
+                    w.shoulder(x, z, rail, if slab { SLAB_TRACK } else { GRAVEL });
                 } else {
                     w.slope(x, z, rail, off - bed - WALK);
                 }
@@ -709,8 +722,7 @@ pub fn line(w: &mut Works, pts: &[V2], prof: &Profile, barrier: &[bool], bed: f6
                     w.set(x, z, rail + room, rail + room + ring, shell);
                     // The room last of all, so another tunnel's wall crossing it does not close it.
                     w.room(x, z, rail - 2, rail - 2, STONE);
-                    let slabbed = slab && off <= TRACK_SPACING / 2.0 + SLAB_OUT;
-                    w.room(x, z, rail - 1, rail - 1, if slabbed { SLAB_TRACK } else { GRAVEL });
+                    w.room(x, z, rail - 1, rail - 1, if slab { SLAB_TRACK } else { GRAVEL });
                     w.room(x, z, rail, rail + room - 1, AIR);
                     if off > bed - 1.0 {
                         // The escape walkway beside the tracks, level with a carriage's step.

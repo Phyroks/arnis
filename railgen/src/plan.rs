@@ -980,19 +980,24 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         let site = &termini[k].3;
         summary.stations.push((name, site.at.x as i32, site.h, site.at.z as i32));
     }
+    let fast_from = net.tracks.len();
     let fast_stops: Vec<(Port, Port, &'static str)> = match &fast {
         Ok((_, stops)) => stops
             .iter()
             .map(|o| {
+                // The high-speed line's stations lie on slab track like the line.
+                w.slab = true;
                 let (back, front) = match o.kind {
                     StopKind::Overtaking => station::overtaking(&mut net, &mut w, o.at, o.dir, o.h, o.port),
                     StopKind::Crossover => station::crossover(&mut net, &mut w, o.at, o.dir, o.h, o.port),
                 };
+                w.slab = false;
                 (back, front, o.kind.name())
             })
             .collect(),
         Err(_) => Vec::new(),
     };
+    let fast_tracks = fast_from..net.tracks.len();
     let mut line_ports: Vec<Vec<(Port, Port)>> = Vec::new();
     for (n, stations, _) in &lines {
         let mut ports = Vec::new();
@@ -1040,9 +1045,12 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         branch_ports.push(ends);
     }
     // So far every track is a station's: they lie on levelled ground and get their ballast here.
-    for track in &net.tracks {
+    for (k, track) in net.tracks.iter().enumerate() {
+        // The high-speed line's stations on slab track, as the line.
+        w.slab = fast_tracks.contains(&k);
         works::ballast(&mut w, &track.pts);
     }
+    w.slab = false;
     w.ballast_between();
 
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
