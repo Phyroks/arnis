@@ -524,43 +524,115 @@ fn headspans(
     out
 }
 
-/// Under headspans the outer tracks' own masts are spared: a mast whose wire runs from a hang point
-/// on one side to one on the other hangs from the headspans alone, the wire straight from hang to
-/// hang. Not a mast that holds a tensioning device, a second wire, or another track's cantilever.
+/// Under headspans the outer tracks' own masts are spared: where a track's wire runs from a hang
+/// point over masts of its own, an overlap's two arms among them, to the next hang point, it hangs
+/// from the headspans alone, the wire straight from hang to hang. Not a mast that holds a
+/// tensioning device, a second wire, a turnout's wires or another track's cantilever.
 /// A spared arm stays in the list as a hang point of no headspan, which nothing builds.
 fn spare_masts(arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &[Tensioner], feeders: &mut Vec<(usize, usize)>, wire_at: &[V2]) {
+    /// Most masts of its own a track keeps between two hang points that are spared.
+    const CHAIN: usize = 5;
     let anchored: std::collections::HashSet<usize> = tensioners.iter().flat_map(|t| [t.mast, t.arm]).collect();
     let mut by_arm: HashMap<usize, Vec<usize>> = HashMap::new();
     for (s, span) in spans.iter().enumerate() {
         by_arm.entry(span.a).or_default().push(s);
         by_arm.entry(span.b).or_default().push(s);
     }
+    let degree = |a: usize| by_arm.get(&a).map_or(0, Vec::len);
+    let other = |s: usize, a: usize| if spans[s].a == a { (spans[s].b, spans[s].ib) } else { (spans[s].a, spans[s].ia) };
+    // A cantilever on another's mast is fine where that is in the chain too (an overlap's upper arm); else the
+    // check for other cantilevers on the chain's masts keeps it.
+    let plain = |a: usize| arms[a].mast != HANG && arms[a].second.is_none() && !anchored.contains(&a);
+    // An overlap: two arms on one mast, the wire coming in ending at one, the next starting at the other.
+    let partner = |a: usize| {
+        (0..arms.len()).find(|&b| {
+            b != a
+                && plain(b)
+                && arms[b].pos[0] == arms[a].pos[0]
+                && arms[b].pos[2] == arms[a].pos[2]
+                && (arms[b].pos[1] - arms[a].pos[1]).abs() <= 1
+                && degree(a) == 1
+                && degree(b) == 1
+        })
+    };
     let mut gone = vec![false; spans.len()];
     let mut added: Vec<Span> = Vec::new();
     let mut spared: Vec<usize> = Vec::new();
+    let mut done = vec![false; arms.len()];
     for a in 0..arms.len() {
-        if arms[a].mast == HANG || arms[a].second.is_some() || arms[a].shares || anchored.contains(&a) {
+        if done[a] || !plain(a) {
             continue;
         }
-        let Some(list) = by_arm.get(&a).filter(|l| l.len() == 2) else { continue };
-        let other = |s: usize| if spans[s].a == a { (spans[s].b, spans[s].ib) } else { (spans[s].a, spans[s].ia) };
-        let ((h1, i1), (h2, i2)) = (other(list[0]), other(list[1]));
-        if arms[h1].mast != HANG || arms[h2].mast != HANG || gone[list[0]] || gone[list[1]] {
+        // Walk the wire both ways from this mast to a hang point, over plain masts and overlaps; from an
+        // overlap's two arms one way each.
+        let (mut chain, starts): (Vec<usize>, Vec<(usize, usize)>) = match degree(a) {
+            2 => (vec![a], by_arm[&a].iter().map(|&s| (a, s)).collect()),
+            1 => match partner(a) {
+                Some(p) => (vec![a, p], vec![(a, by_arm[&a][0]), (p, by_arm[&p][0])]),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let mut ends: Vec<(usize, u8)> = Vec::new();
+        let mut used: Vec<usize> = Vec::new();
+        for (from, first) in starts {
+            let (mut at, mut via) = (from, first);
+            let end = loop {
+                if gone[via] {
+                    break None;
+                }
+                used.push(via);
+                let (next, i) = other(via, at);
+                if arms[next].mast == HANG {
+                    break Some((next, i));
+                }
+                if !plain(next) || chain.contains(&next) || chain.len() >= CHAIN {
+                    break None;
+                }
+                chain.push(next);
+                let list = &by_arm[&next];
+                if list.len() == 2 {
+                    (at, via) = (next, if list[0] == via { list[1] } else { list[0] });
+                } else if let Some(p) = partner(next).filter(|p| !chain.contains(p)) {
+                    chain.push(p);
+                    (at, via) = (p, by_arm[&p][0]);
+                } else {
+                    break None;
+                }
+            };
+            match end {
+                Some(e) => ends.push(e),
+                None => break,
+            }
+        }
+        let [(h1, i1), (h2, i2)] = ends[..] else { continue };
+        // The hang points on either side of the masts, not both behind them.
+        let mid = wire_at[a];
+        let across = wire_at[h1].sub(mid).dot(wire_at[h2].sub(mid)) >= 0.0;
+        if h1 == h2 || across || wire_at[h1].sub(wire_at[h2]).len() > SPAN_MAX + SPAN {
             continue;
         }
-        // Another track's cantilever on this mast: it keeps its mast.
-        let mast = arms[a].pos;
-        let carries = arms.iter().enumerate().any(|(b, o)| {
-            b != a && o.mast != HANG && (o.pos[0] - mast[0]).abs() <= 2 && (o.pos[2] - mast[2]).abs() <= 2
+        // Another track's cantilever on one of these masts: they keep their masts.
+        let carries = chain.iter().any(|&c| {
+            let mast = arms[c].pos;
+            arms.iter().enumerate().any(|(b, o)| {
+                !chain.contains(&b) && o.mast != HANG && (o.pos[0] - mast[0]).abs() <= 2 && (o.pos[2] - mast[2]).abs() <= 2
+            })
         });
-        if carries || wire_at[h1].sub(wire_at[h2]).len() > SPAN_MAX + SPAN {
+        if carries {
             continue;
         }
-        gone[list[0]] = true;
-        gone[list[1]] = true;
+        for &s in &used {
+            gone[s] = true;
+        }
         added.push(Span { a: h1, ia: i1, b: h2, ib: i2 });
-        arms[a].mast = HANG;
-        spared.push(a);
+        for &c in &chain {
+            done[c] = true;
+            spared.push(c);
+        }
+    }
+    for &c in &spared {
+        arms[c].mast = HANG;
     }
     let mut kept: Vec<Span> = spans.iter().enumerate().filter(|&(s, _)| !gone[s]).map(|(_, s)| *s).collect();
     kept.extend(added);
