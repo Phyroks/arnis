@@ -3,10 +3,10 @@ with mountains taller and the world higher to make room for them; plains, valley
 they were, so that railway lines find their way through. A realistic landscape at a larger scale
 than vanilla, without the extreme heights of JJThunder To The Max.
 
-The pack is built from the vanilla files in a Minecraft 1.20.1 jar, so it holds no copy of them
-here:
+The pack is built from the vanilla files in a Minecraft jar (1.20.1 or 1.21.1, the pack takes that
+version's data format), so it holds no copy of them here:
 
-    python3 make_datapack.py <minecraft 1.20.1 jar> <out folder>
+    python3 make_datapack.py <minecraft jar> <out folder>
 
 Put the folder that comes out into a new world's `datapacks` before it is first opened, and create
 the world with the world type "Large Biomes" (server: level-type=minecraft:large_biomes).
@@ -35,6 +35,10 @@ VANILLA = "data/minecraft/"
 def main(jar: str, out: str) -> None:
     root = Path(out)
     with zipfile.ZipFile(jar) as z:
+        # The data format of the jar's version: a pack of another one is refused or misread.
+        pack_format = json.loads(z.read("version.json"))["pack_version"]
+        pack_format = pack_format["data"] if isinstance(pack_format, dict) else pack_format
+
         def read(path: str):
             return json.loads(z.read(VANILLA + path))
 
@@ -89,7 +93,7 @@ def main(jar: str, out: str) -> None:
 
     (root / "pack.mcmeta").write_text(json.dumps({
         "pack": {
-            "pack_format": 15,
+            "pack_format": pack_format,
             "description": "railgen terrain: large biomes with taller mountains",
         }
     }, indent=2))
