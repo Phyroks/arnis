@@ -15,7 +15,11 @@
   --red: #e0262b;
   --red-2: #b3161b;
   --red-dark: #5c0b0e;
-  --lamp: #ffb03a;
+  --lamp: #ffc23a;
+  /* Done and reachable: green, so that red stays for errors and the app's own accent. */
+  --ok: #34b44c;
+  --ok-2: #1f7f35;
+  --ok-light: #7ee08c;
   --font-body: "Inter", system-ui, sans-serif;
   --font-pixel: "Pixelify Sans", "Inter", system-ui, sans-serif;
   --font-label: "Silkscreen", ui-monospace, monospace;
@@ -61,9 +65,9 @@ header {
 .target { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 .target label { font: 400 10px/1 var(--font-label); color: var(--muted); letter-spacing: .2em; text-transform: uppercase; }
 
-/* A redstone lamp: lit when the service answers, dark red when not. */
+/* A lamp: green when the service answers, dark red when not. */
 .dot { width: 12px; height: 12px; display: inline-block; background: #3a2a1a; box-shadow: inset 0 0 0 2px #000; }
-.dot.up { background: var(--lamp); box-shadow: inset 0 0 0 2px #7a4a10, 0 0 10px rgba(255, 176, 58, .7); }
+.dot.up { background: var(--ok-light); box-shadow: inset 0 0 0 2px var(--ok-2), 0 0 10px rgba(126, 224, 140, .6); }
 .dot.down { background: var(--red-dark); box-shadow: inset 0 0 0 2px #000; }
 
 main {
@@ -135,6 +139,8 @@ button:focus-visible { outline: 3px solid var(--red); outline-offset: 2px; }
 button:disabled { opacity: .45; cursor: default; filter: none; transform: none; }
 button.primary { background: var(--red); box-shadow: inset 0 0 0 1px #ff6a6e, inset 0 -4px 0 var(--red-2); }
 button.primary:active { box-shadow: inset 0 0 0 1px #ff6a6e, inset 0 -2px 0 var(--red-2); }
+button.ok { background: var(--ok); box-shadow: inset 0 0 0 1px var(--ok-light), inset 0 -4px 0 var(--ok-2); }
+button.ok:active { box-shadow: inset 0 0 0 1px var(--ok-light), inset 0 -2px 0 var(--ok-2); }
 button.ghost { background: transparent; box-shadow: inset 0 0 0 1px var(--edge-2); }
 button.danger { color: #ff7b7f; }
 form button.primary { width: 100%; padding: 13px; font-size: 15px; }
@@ -161,19 +167,19 @@ form button.primary { width: 100%; padding: 13px; font-size: 15px; }
   white-space: nowrap;
 }
 .badge.running { color: var(--lamp); box-shadow: inset 0 0 0 1px #5a3a10; }
-.badge.done { color: #fff; background: var(--red); box-shadow: inset 0 0 0 1px #ff6a6e, inset 0 -2px 0 var(--red-2); }
+.badge.done { color: #fff; background: var(--ok); box-shadow: inset 0 0 0 1px var(--ok-light), inset 0 -2px 0 var(--ok-2); }
 .badge.failed { color: #ff7b7f; background: #2a0c0e; box-shadow: inset 0 0 0 1px var(--red-dark); }
 .badge.cancelled { color: var(--muted); box-shadow: inset 0 0 0 1px var(--edge-2); }
 
-/* The steps as a row of blocks: red when done, a lit lamp while running. */
+/* The steps as a row of blocks: green when done, a lit yellow lamp while running, red only when failed. */
 .steps { list-style: none; display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; padding: 0; margin: 16px 0 8px; }
 .steps li { font: 400 9.5px/1.2 var(--font-label); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .steps .bar { height: 12px; background: var(--field); border: 2px solid var(--line); box-shadow: inset 0 0 0 1px var(--edge); margin-bottom: 6px; overflow: hidden; }
-.steps .fill { height: 100%; width: 0; background: var(--red); box-shadow: inset 0 -2px 0 var(--red-2); transition: width .4s; }
+.steps .fill { height: 100%; width: 0; background: var(--ok); box-shadow: inset 0 -2px 0 var(--ok-2); transition: width .4s; }
 .steps li.running { color: var(--lamp); }
 .steps li.running .fill { background: var(--lamp); box-shadow: inset 0 -2px 0 #b06a10, 0 0 8px rgba(255, 176, 58, .6); }
 .steps li.failed { color: #ff7b7f; }
-.steps li.failed .fill { width: 100%; background: repeating-linear-gradient(45deg, var(--red-dark) 0 4px, #2a0c0e 4px 8px); box-shadow: none; }
+.steps li.failed .fill { width: 100%; background: repeating-linear-gradient(45deg, var(--red) 0 4px, var(--red-dark) 4px 8px); box-shadow: none; }
 .steps li.done { color: var(--text); }
 
 .job-detail { margin: 8px 0 0; }

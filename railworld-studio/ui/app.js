@@ -267,7 +267,7 @@ function renderJob(job) {
       const where = await invoke("download", { target, id: job.id, file, name });
       if (where) node.querySelector(".job-detail").textContent = `Gespeichert: ${where}`;
     };
-    action("Welt speichern", () => save("world.zip", `${job.params.name}.zip`), "primary");
+    action("Welt speichern", () => save("world.zip", `${job.params.name}.zip`), "ok");
     action("Mods speichern", () => save("mods.zip", `${job.params.name}-mods.zip`));
   }
   return node;
