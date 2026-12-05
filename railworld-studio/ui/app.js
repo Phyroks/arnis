@@ -173,6 +173,87 @@ const LABELS = { "world.zip": "Welt", "mods.zip": "Mods", "modpack.mrpack": "Mod
  * drawn anew every few seconds.
  */
 const fetches = new Map();
+/** Open panels of temporary download links, by target/job. */
+const linkPanels = new Map();
+
+/** The address a computer is reached at, for links others open. */
+function baseUrl() {
+  if (target === "local") return "http://127.0.0.1:7878";
+  return (config?.remotes.find((r) => r.name === target)?.url || "").replace(/\/+$/, "");
+}
+
+/**
+ * Opens or closes a job's panel of temporary links: one per download, good for the time chosen and without the
+ * token, for a panel's "download from URL" (Pelican, Pterodactyl) or a browser on another machine.
+ */
+async function toggleLinks(job, node) {
+  const key = `${target}/${job.id}`;
+  if (linkPanels.has(key)) {
+    linkPanels.get(key).remove();
+    linkPanels.delete(key);
+    return;
+  }
+  const panel = document.createElement("div");
+  panel.className = "links";
+  linkPanels.set(key, panel);
+  node.querySelector(".job-actions").before(panel);
+  const head = document.createElement("div");
+  head.className = "links-head";
+  const title = document.createElement("span");
+  title.className = "links-title";
+  title.textContent = "Download-Links";
+  const hours = document.createElement("select");
+  for (const [h, text] of [[1, "1 Stunde"], [24, "24 Stunden"], [168, "7 Tage"]]) hours.add(new Option(`gültig ${text}`, h, h === 24, h === 24));
+  head.append(title, hours);
+  const rows = document.createElement("div");
+  rows.className = "links-rows";
+  const note = document.createElement("p");
+  note.className = "links-note";
+  note.textContent =
+    target === "local"
+      ? "Diese Links zeigen auf diesen Rechner und gehen nur hier. Für einen Server im Netz den Auftrag dort bauen."
+      : "Ohne Token nutzbar, je Link nur diese eine Datei und nur bis zum Ablauf. Etwa in Pelican unter „Download from URL“ einfügen; die Server-Zip ist ein fertiger NeoForge-Server.";
+  panel.append(head, rows, note);
+  const make = async () => {
+    rows.replaceChildren();
+    const base = baseUrl();
+    for (const file of ["server.zip", "world.zip", "modpack.mrpack", "mods.zip"]) {
+      const row = document.createElement("div");
+      row.className = "link-row";
+      const label = document.createElement("span");
+      label.className = "link-label";
+      label.textContent = LABELS[file];
+      const field = document.createElement("input");
+      field.readOnly = true;
+      field.value = "wird erstellt …";
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "ghost";
+      copy.textContent = "Kopieren";
+      copy.disabled = true;
+      row.append(label, field, copy);
+      rows.append(row);
+      try {
+        const link = await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/${file}/link`, body: { hours: Number(hours.value) } });
+        field.value = base + link.path;
+        field.title = `gültig bis ${new Date(link.expires * 1000).toLocaleString("de-DE")}`;
+        copy.disabled = false;
+        copy.addEventListener("click", async () => {
+          await navigator.clipboard.writeText(field.value);
+          copy.textContent = "Kopiert";
+          setTimeout(() => (copy.textContent = "Kopieren"), 1500);
+        });
+        field.addEventListener("focus", () => field.select());
+      } catch (e) {
+        field.value = german(String(e));
+        row.classList.add("failed");
+      }
+    }
+  };
+  hours.addEventListener("change", make);
+  await make();
+}
+
 /** The element that shows a job's downloads, by job id, kept across the card's redrawing. */
 const fetchLines = new Map();
 
@@ -496,6 +577,8 @@ function renderJob(job) {
     // After the other actions, once they are all in.
     queueMicrotask(() => actions.append(del));
   }
+  // The links asked for, kept across the card's redrawing.
+  if (linkPanels.has(`${target}/${job.id}`)) node.querySelector(".job-actions").before(linkPanels.get(`${target}/${job.id}`));
   // The map above the question about it.
   if (maps.has(key)) node.insertBefore(maps.get(key).wrap, node.querySelector(".review-bar"));
   if (job.state === "done") {
@@ -520,6 +603,7 @@ function renderJob(job) {
     // Packed on the first request, which takes a minute for a large world.
     action("Modrinth-Pack", () => save("modpack.mrpack", `${job.params.name}.mrpack`));
     action("Server-Zip", () => save("server.zip", `${job.params.name}-server.zip`));
+    action("Download-Links", () => toggleLinks(job, node), "ghost");
   }
   return node;
 }

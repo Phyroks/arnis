@@ -16,6 +16,9 @@
 //! GET  /jobs/{id}/server.zip     a ready NeoForge server with mods and world (made on the first call)
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
 //! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
+//! POST /jobs/{id}/{file}/link    a link to one of the four downloads that works without the token for a while
+//!                                ({"hours": n}, 24 when not given, at most 168): {"path", "expires"}
+//! GET  /dl/{expires}/{signature}/{id}/{file}  that download, for a panel's "download from URL" or a browser
 //!
 //! GET    /mods                   the mod jars the servers load: name, size and hash of each
 //! PUT    /mods/{name}.jar        adds or replaces one (the jar as the body)
@@ -94,7 +97,7 @@ pub fn serve(env: Env, address: &str, parallel: usize, token: Option<String>, ex
 fn answer(mut request: Request, env: &Env, queue: &Queue, token: Option<&str>) {
     {
         // Parameters are small; only a mod's jar, sent with the token, may be large.
-        let authorized = authorized(&request, token);
+        let authorized = authorized(&request, token) || (*request.method() == Method::Get && signed(request.url(), token));
         let upload = authorized && *request.method() == Method::Put && request.url().starts_with("/mods/");
         let limit = if upload { MOD_MAX } else { 64 * 1024 };
         let mut body = Vec::new();
@@ -104,7 +107,7 @@ fn answer(mut request: Request, env: &Env, queue: &Queue, token: Option<&str>) {
         } else if body.len() as u64 > limit {
             error(413, "too large")
         } else {
-            handle(&request, &body, env, queue)
+            handle(&request, &body, env, queue, token)
         };
         let _ = match reply {
             Reply::Json(code, body) => request.respond(with_headers(Response::from_string(body.to_string()).with_status_code(code), "application/json")),
@@ -211,13 +214,56 @@ fn jar_name(name: &str) -> Option<&str> {
     ok.then_some(name)
 }
 
-fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
+/// The files a temporary link may be made for.
+const LINKABLE: [&str; 4] = ["world.zip", "mods.zip", "modpack.mrpack", "server.zip"];
+
+/// The signature of a temporary download link: HMAC-SHA256 under the token over its end, job and file, the first 32
+/// hex digits. Whoever has the link gets that one file until then, and nothing else.
+fn signature(token: &str, expires: u64, id: &str, file: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key = [0u8; 64];
+    if token.len() > 64 {
+        key[..32].copy_from_slice(&Sha256::digest(token.as_bytes()));
+    } else {
+        key[..token.len()].copy_from_slice(token.as_bytes());
+    }
+    let pad = |b: u8| key.iter().map(|k| k ^ b).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(format!("{expires}/{id}/{file}")).finalize();
+    let outer = Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    outer.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a URL is a temporary download link still good: /dl/{expires}/{signature}/{id}/{file}.
+fn signed(url: &str, token: Option<&str>) -> bool {
+    let path = url.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let ["dl", expires, sig, id, file] = parts.as_slice() else { return false };
+    let Ok(expires) = expires.parse::<u64>() else { return false };
+    if expires < job::now() || !LINKABLE.contains(file) {
+        return false;
+    }
+    match token {
+        None => true,
+        // Compared byte by byte to the end, so the time taken tells nothing of how much was right.
+        Some(token) => {
+            let want = signature(token, expires, id, file);
+            want.len() == sig.len() && want.bytes().zip(sig.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+        }
+    }
+}
+
+fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue, token: Option<&str>) -> Reply {
     if *request.method() == Method::Options {
         return Reply::Empty;
     }
     let body = String::from_utf8_lossy(bytes);
     let path = request.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    // A temporary link (its signature checked before) is the download it names.
+    let parts: Vec<&str> = match parts.as_slice() {
+        ["dl", _, _, id, file] => vec!["jobs", id, file],
+        _ => parts,
+    };
     let jobs = env.root.join("jobs");
     // An id is digits and dashes only: nothing that reaches outside the jobs folder.
     let valid = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == '-') && jobs.join(id).join("job.json").exists();
@@ -338,6 +384,13 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
                 }
                 Err(e) => error(400, e),
             }
+        }
+        (Method::Post, ["jobs", id, file, "link"]) if valid(id) && LINKABLE.contains(file) => {
+            let hours = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["hours"].as_u64()).unwrap_or(24).clamp(1, 168);
+            let expires = job::now() + hours * 3600;
+            // Without a token every request is let in anyway; the link is the plain one with an end on it.
+            let sig = token.map_or_else(|| "open".to_string(), |t| signature(t, expires, id, file));
+            Reply::Json(200, json!({ "path": format!("/dl/{expires}/{sig}/{id}/{file}"), "expires": expires }))
         }
         (Method::Get, ["jobs", id, file]) if valid(id) => {
             let dir = jobs.join(id);
