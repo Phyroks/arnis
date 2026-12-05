@@ -200,7 +200,14 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
     // An id is digits and dashes only: nothing that reaches outside the jobs folder.
     let valid = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == '-') && jobs.join(id).join("job.json").exists();
     match (request.method(), parts.as_slice()) {
-        (Method::Get, ["health"]) => Reply::Json(200, json!({"ok": true, "minecraft": "1.21.1", "neoforge": crate::server::NEOFORGE})),
+        // What it is and which build: the app says when it is older than itself.
+        (Method::Get, ["health"]) => Reply::Json(200, json!({
+            "ok": true,
+            "minecraft": "1.21.1",
+            "neoforge": crate::server::NEOFORGE,
+            "commit": env!("RAILWORLD_COMMIT"),
+            "built": env!("RAILWORLD_BUILT").parse::<u64>().unwrap_or(0),
+        })),
         // The mods the servers load: the app keeps them in step with its own folder.
         (Method::Get, ["mods"]) => Reply::Json(200, json!(crate::mods::list(&env.mods))),
         (Method::Put, ["mods", name]) => match jar_name(name) {

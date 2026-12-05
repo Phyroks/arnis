@@ -8,6 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const NEOFORGE: &str = "21.1.219";
+/// What each server tick gives the mods' build steps, in ms (they keep to 40 on a played server).
+const TICK_BUDGET_MS: u32 = 200;
 const RCON_PASSWORD: &str = "railworld";
 /// Lines in the log that mean the server will not get any further.
 const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Caught exception in thread \"Server thread\"", "Crash report saved"];
@@ -99,7 +101,10 @@ pub fn prepare(setup: &Setup) -> Result<Ports, String> {
     );
     std::fs::write(dir.join("server.properties"), properties).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("eula.txt"), "eula=true\n").map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("user_jvm_args.txt"), format!("-Xmx{}G\n", setup.memory_gb)).map_err(|e| e.to_string())?;
+    // Nobody plays on this server: the build steps may take most of each tick, not the 40 ms that keep a played
+    // server smooth.
+    let args = format!("-Xmx{}G\n-Drailworld.tickBudgetMs={TICK_BUDGET_MS}\n", setup.memory_gb);
+    std::fs::write(dir.join("user_jvm_args.txt"), args).map_err(|e| e.to_string())?;
     Ok(ports)
 }
 

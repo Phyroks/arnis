@@ -73,7 +73,8 @@ impl Params {
             stations: number("stations", 20, 2, 200)? as u32,
             spacing: number("spacing", 1400, 200, 10000)? as u32,
             branches: number("branches", 8, 0, 100)? as u32,
-            memory_gb: number("memory_gb", 16, 2, 512)? as u32,
+            // 0: a share of this machine's memory, decided when the job starts.
+            memory_gb: number("memory_gb", 0, 0, 512)? as u32,
             review: v.get("review").map_or(Ok(true), |r| r.as_bool().or_else(|| r.as_str().map(|s| s == "yes" || s == "true")).ok_or("review is yes or no"))?,
             fast_stations: number("fast_stations", 0, 0, 8)? as u32,
             platform: number("platform", 96, 48, 512)? as u32,
@@ -113,6 +114,34 @@ pub struct Env {
     pub java: String,
     pub mods: PathBuf,
     pub railgen: PathBuf,
+    /// How many jobs run at a time: they share the machine's memory.
+    pub parallel: usize,
+}
+
+/// This machine's memory in GB, as far as it can be learnt; 16 where not.
+fn total_memory_gb() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        if let Some(kb) = info.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()) {
+            return (kb / (1 << 20)) as u32;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+        if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+            return (bytes >> 30) as u32;
+        }
+    }
+    16
+}
+
+/// The memory a job's server gets: what was asked, or with none 60 % of the machine's shared by the jobs at a time,
+/// from 4 to 96 GB. More of it spares the build its pauses for the server to save chunks and free memory.
+fn memory_for(asked: u32, parallel: usize) -> u32 {
+    if asked > 0 {
+        return asked;
+    }
+    (total_memory_gb() * 6 / 10 / parallel.max(1) as u32).clamp(4, 96)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,7 +341,7 @@ impl Job {
             installed: &installed,
             dir: &server_dir,
             seed: p.seed,
-            memory_gb: p.memory_gb,
+            memory_gb: memory_for(p.memory_gb, env.parallel),
             mods: &env.mods,
         })?;
         if !planned {

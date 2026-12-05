@@ -34,7 +34,7 @@ world options:
   --stations N     stations of the main network (default 20)
   --spacing BLOCKS least distance between stations (default 1400)
   --branches N     branch lines beyond the main network (default 8)
-  --memory GB      the server's memory (default 16)
+  --memory GB      the server's memory (default: 60 % of this machine's, shared by the jobs at a time)
   --fast-stations N    stations with platforms on the high-speed line (default 0)
   --platform BLOCKS    platform length at local and main line stations (default 96)
   --fast-platform BLOCKS  at the high-speed line's stations (default 192)";
@@ -98,9 +98,10 @@ fn run() -> Result<(), String> {
             result
         }
         "serve" => {
-            let env = env(&root, &mut opts)?;
+            let mut env = env(&root, &mut opts)?;
             let listen = opts.remove("listen").unwrap_or_else(|| "127.0.0.1:7878".into());
             let parallel = opts.remove("parallel").map_or(Ok(1), |v| v.parse().map_err(|_| "--parallel needs a number".to_string()))?;
+            env.parallel = parallel;
             let token = opts.remove("token").or_else(|| std::env::var("RAILWORLD_TOKEN").ok()).filter(|t| !t.is_empty());
             let exit_with_stdin = opts.remove("exit-with-stdin").is_some_and(|v| v == "yes");
             unknown(&opts)?;
@@ -142,6 +143,7 @@ fn env(root: &std::path::Path, opts: &mut HashMap<String, String>) -> Result<job
         // Without one, ROOT/mods: on a server the app sends its mods there.
         mods: opts.remove("mods").map_or_else(|| root.join("mods"), PathBuf::from),
         railgen: PathBuf::from(opts.remove("railgen").ok_or(format!("--railgen is missing\n\n{USAGE}"))?),
+        parallel: 1,
     })
 }
 

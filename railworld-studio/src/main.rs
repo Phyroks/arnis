@@ -292,6 +292,50 @@ async fn probe(url: String, token: String) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The app's own build: its commit, when the railworld it brings last changed (a server's older is outdated), and
+/// when the app as a whole last changed (to compare with the newest release).
+#[tauri::command]
+fn about() -> Value {
+    serde_json::json!({
+        "commit": env!("RAILWORLD_COMMIT"),
+        "service_built": env!("RAILWORLD_BUILT").parse::<u64>().unwrap_or(0),
+        "studio_built": env!("STUDIO_BUILT").parse::<u64>().unwrap_or(0),
+    })
+}
+
+/// The newest release of the app on GitHub: when its commit was made and where to get it; nothing if GitHub is out
+/// of reach (the app works on without knowing).
+#[tauri::command]
+async fn latest_release() -> Option<Value> {
+    let get = |url: &str| -> Option<Value> {
+        agent().get(url).set("User-Agent", "railworld-studio").set("Accept", "application/vnd.github+json").call().ok()?.into_json().ok()
+    };
+    let release = get("https://api.github.com/repos/Phyroks/railworld/releases/tags/railworld-studio-latest")?;
+    let sha = release["target_commitish"].as_str()?.to_string();
+    let commit = get(&format!("https://api.github.com/repos/Phyroks/railworld/commits/{sha}"))?;
+    let date = commit["commit"]["committer"]["date"].as_str()?.to_string();
+    Some(serde_json::json!({"commit": sha, "date": date, "url": release["html_url"]}))
+}
+
+/// Opens a web page in the browser.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("only https pages".into());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    command.arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Lets the user pick a folder or a file for the settings.
 #[tauri::command]
 async fn pick(folder: bool) -> Option<String> {
@@ -308,7 +352,7 @@ fn main() {
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick, sync_mods, probe])
+        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, pick, sync_mods, probe, about, latest_release, open_url])
         .build(tauri::generate_context!())
         .expect("Railworld Studio could not start")
         .run(|handle, event| {

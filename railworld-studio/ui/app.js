@@ -34,14 +34,17 @@ function fillTargets() {
 async function checkTarget() {
   const dot = $("#target-state");
   try {
-    await invoke("api", { target, method: "GET", path: "/health", body: null });
+    const health = await invoke("api", { target, method: "GET", path: "/health", body: null });
     reachable = true;
     dot.className = "dot up";
     dot.title = "erreichbar";
+    checkServerVersion(health);
   } catch (e) {
     reachable = false;
     dot.className = "dot down";
     dot.title = String(e);
+    serverNotice = null;
+    renderNotices();
   }
   $("#local-start").hidden = reachable || target !== "local";
   $("#order button[type=submit]").disabled = !reachable;
@@ -572,10 +575,115 @@ function confirmUnreachable() {
   return false;
 }
 
+// ---- updates -------------------------------------------------------------------------------------------------
+
+let about = null;
+let appNotice = null;
+let serverNotice = null;
+
+function dateOf(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleDateString("de-DE") : "unbekannt";
+}
+
+/** Compares the server's railworld with the one this app brings: older is to be updated, newer means the app is. */
+function checkServerVersion(health) {
+  if (!about) return;
+  const built = health.built || 0;
+  const remote = config.remotes.find((r) => r.name === target);
+  if (built < about.service_built) {
+    if (target === "local") {
+      serverNotice = {
+        title: "Der Dienst auf diesem Rechner ist älter als die App",
+        text: "Ein Dienst einer früheren App-Version läuft noch. Die App einmal beenden und neu starten.",
+        commands: [],
+      };
+    } else {
+      const token = remote?.token || "<token>";
+      serverNotice = {
+        title: `„${target}“ läuft mit einer älteren railworld (Stand ${dateOf(built)}, die App bringt ${dateOf(about.service_built)} mit)`,
+        text: "Auf dem Server den Befehl ausführen, mit dem er eingerichtet wurde. Token und Welten bleiben erhalten.",
+        commands: [
+          `curl -fsSL ${INSTALL_URL} | sudo sh`,
+          `docker pull ${IMAGE} && docker rm -f railworld && docker run -d --name railworld --restart unless-stopped -p 7878:7878 -e RAILWORLD_TOKEN=${token} -v railworld:/data ${IMAGE}`,
+        ],
+      };
+    }
+  } else if (built > about.service_built + 60 && target !== "local") {
+    serverNotice = {
+      title: `„${target}“ ist neuer als diese App`,
+      text: "Aufträge laufen trotzdem; für neue Einstellungen die App aktualisieren.",
+      commands: [],
+      button: appNotice?.button,
+    };
+  } else {
+    serverNotice = null;
+  }
+  renderNotices();
+}
+
+/** Asks GitHub for the newest release of the app; a newer one gets a notice with its download. */
+async function checkAppVersion() {
+  const release = await invoke("latest_release").catch(() => null);
+  if (!release || !about) return;
+  const released = Math.floor(new Date(release.date).getTime() / 1000);
+  if (released > about.studio_built + 60 && !release.commit.startsWith(about.commit)) {
+    appNotice = {
+      title: "Eine neue Version von Railworld Studio ist da",
+      text: `Stand ${dateOf(released)}, diese App ist vom ${dateOf(about.studio_built)}. Herunterladen, installieren, die App neu starten.`,
+      commands: [],
+      button: { label: "Herunterladen", url: release.url },
+    };
+    renderNotices();
+  }
+}
+
+function renderNotices() {
+  const box = $("#notices");
+  box.replaceChildren(...[appNotice, serverNotice].filter(Boolean).map((n) => {
+    const el = document.createElement("div");
+    el.className = "notice";
+    const head = document.createElement("div");
+    head.className = "head";
+    const title = document.createElement("p");
+    title.textContent = n.title;
+    head.append(title);
+    if (n.button) {
+      const b = document.createElement("button");
+      b.className = "ok";
+      b.textContent = n.button.label;
+      b.addEventListener("click", () => invoke("open_url", { url: n.button.url }));
+      head.append(b);
+    }
+    const text = document.createElement("p");
+    text.className = "text";
+    text.textContent = n.text;
+    el.append(head, text);
+    for (const command of n.commands) {
+      const row = document.createElement("div");
+      row.className = "command";
+      const code = document.createElement("code");
+      code.textContent = command;
+      const copy = document.createElement("button");
+      copy.className = "ghost";
+      copy.textContent = "Kopieren";
+      copy.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(command).catch(() => getSelection().selectAllChildren(code));
+        copy.textContent = "Kopiert";
+        setTimeout(() => { copy.textContent = "Kopieren"; }, 1500);
+      });
+      row.append(code, copy);
+      el.append(row);
+    }
+    return el;
+  }));
+}
+
 // ---- start ---------------------------------------------------------------------------------------------------
 
 async function init() {
   config = await invoke("config_get");
+  about = await invoke("about").catch(() => null);
+  checkAppVersion();
   fillTargets();
   updateRanges();
   $("#order").addEventListener("input", updateRanges);

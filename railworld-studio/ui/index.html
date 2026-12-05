@@ -32,6 +32,9 @@
     <button id="open-settings" class="ghost">Einstellungen</button>
   </header>
 
+  <!-- Updates to make: of the app, or of the server chosen. -->
+  <div id="notices"></div>
+
   <main>
     <section class="panel card order">
       <p class="kicker">Bestellen</p>
@@ -82,7 +85,7 @@
             </select>
           </label>
           <label>Speicher des Servers (GB)
-            <input name="memory_gb" type="number" min="2" max="512" value="16">
+            <input name="memory_gb" type="number" min="2" max="512" placeholder="automatisch: 60 % des Rechners">
           </label>
         </details>
         <label class="check">
