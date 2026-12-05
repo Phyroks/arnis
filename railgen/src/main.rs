@@ -11,6 +11,7 @@ mod geom;
 mod line;
 mod net;
 mod plan;
+mod preview;
 mod route;
 mod station;
 mod survey;
@@ -77,6 +78,7 @@ fn run() -> Result<(), String> {
     net.write(&dir).map_err(|e| format!("{}: {e}", net::FILE_NAME))?;
     let wires = catenary::plan(&net, works.columns());
     wires.write(&dir).map_err(|e| format!("{}: {e}", catenary::FILE_NAME))?;
+    preview::write(&dir, &survey, &net, &summary).map_err(|e| format!("{}: {e}", preview::FILE_NAME))?;
     println!("overhead line: {} masts, {} tensioning devices", wires.masts(), wires.tensioners());
 
     println!("{} stations:", summary.stations.len());

@@ -10,6 +10,7 @@
 //! GET  /jobs/{id}/world.zip      the finished world
 //! GET  /jobs/{id}/mods.zip       the mods to play it with
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
+//! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
 //!
 //! With a token every request needs `Authorization: Bearer <token>`.
 
@@ -212,6 +213,11 @@ fn handle(request: &Request, body: &str, env: &Env, queue: &Queue, token: Option
                 "world.zip" => status.world_zip.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
                 "mods.zip" => status.mods.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
                 "plan.txt" => Reply::File(dir.join("plan.txt"), "text/plain; charset=utf-8"),
+                // railgen's picture of the plan, there from the plan step on.
+                "preview.json" => {
+                    let path = dir.join("server/world/rail_preview.json");
+                    if path.exists() { Reply::File(path, "application/json") } else { error(404, "the plan is not done yet") }
+                }
                 _ => error(404, "no such file"),
             }
         }

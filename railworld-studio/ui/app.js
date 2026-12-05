@@ -111,6 +111,42 @@ async function order(event) {
   button.disabled = !reachable;
 }
 
+// ---- maps ----------------------------------------------------------------------------------------------------
+
+// Open maps by target and job: their element moves into each new rendering of the job, so zoom and position stay.
+const maps = new Map();
+
+async function openMap(key, id) {
+  const preview = await invoke("api", { target, method: "GET", path: `/jobs/${id}/preview.json`, body: null });
+  const wrap = document.createElement("div");
+  wrap.className = "map";
+  const canvas = document.createElement("canvas");
+  const legend = document.createElement("div");
+  legend.className = "legend";
+  const lines = preview.lines.reduce((n, l) => ({ ...n, [l.kind]: (n[l.kind] || 0) + 1 }), {});
+  const bridges = preview.structures.filter((s) => s.kind === "bridge").length;
+  const tunnels = preview.structures.length - bridges;
+  for (const [cls, label] of [
+    ["fast", "Schnellfahrstrecke"], ["main", "Hauptstrecke"], ["branch", "Nebenbahn"], ["station", "Bahnhofsgleise"],
+    ["bridge", `${bridges} Brücken`], ["tunnel", `${tunnels} Tunnel`], ["stop", `${preview.stations.length} Bahnhöfe`],
+  ]) {
+    if (["fast", "main", "branch"].includes(cls) && !lines[cls]) continue;
+    const item = document.createElement("span");
+    item.className = `key ${cls}`;
+    item.textContent = label;
+    legend.append(item);
+  }
+  const hint = document.createElement("span");
+  hint.className = "hint";
+  hint.textContent = "Mausrad zoomt · ziehen verschiebt · Doppelklick zeigt alles";
+  legend.append(hint);
+  wrap.append(canvas, legend);
+  const map = new window.PlanMap(canvas, preview);
+  maps.set(key, { wrap, map });
+  // Drawn once it is on the page and has its size.
+  requestAnimationFrame(() => requestAnimationFrame(() => map.draw()));
+}
+
 // ---- jobs ----------------------------------------------------------------------------------------------------
 
 function duration(seconds) {
@@ -217,6 +253,15 @@ function renderJob(job) {
       await refresh();
     }, "danger");
   }
+  const planned = job.steps.find((s) => s.name === "plan")?.state === "done";
+  const key = `${target}/${job.id}`;
+  if (planned) {
+    action(maps.has(key) ? "Karte schließen" : "Karte", async () => {
+      if (maps.has(key)) maps.delete(key); else await openMap(key, job.id);
+      await refresh();
+    });
+  }
+  if (maps.has(key)) node.append(maps.get(key).wrap);
   if (job.state === "done") {
     const save = async (file, name) => {
       const where = await invoke("download", { target, id: job.id, file, name });
