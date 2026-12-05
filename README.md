@@ -1,11 +1,37 @@
-<img src="railworld-studio/icons/icon.png" width="96" alt="Railworld" align="right">
+<img src="assets/railworld/banner.png" width="100%" alt="Railworld: Welten mit realistischem Bahnnetz, auf Knopfdruck geplant und gebaut">
 
 # Railworld
+
+[![App](https://github.com/Phyroks/railworld/actions/workflows/railworld-studio.yml/badge.svg)](https://github.com/Phyroks/railworld/actions/workflows/railworld-studio.yml)
+[![Dienst](https://github.com/Phyroks/railworld/actions/workflows/railworld.yml/badge.svg)](https://github.com/Phyroks/railworld/actions/workflows/railworld.yml)
+[![Download](https://img.shields.io/badge/Railworld_Studio-herunterladen-e0262b)](https://github.com/Phyroks/railworld/releases/tag/railworld-studio-latest)
+![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1_NeoForge-34b44c)
 
 Minecraft-Welten mit einem realistischen deutschen Bahnnetz, auf Knopfdruck. Railworld legt eine Landschaft an,
 vermisst sie, plant darauf Bahnhöfe, Hauptstrecken, Schnellfahrstrecken und Nebenbahnen und baut das Netz mit
 [Create](https://modrinth.com/mod/create) für **Minecraft 1.21.1 mit NeoForge**: Erdbau, Brücken und Tunnel,
 Gleise und Weichen, Signale und Oberleitung. Heraus kommt eine fertige Welt zum Spielen.
+
+<img src="assets/railworld/app.png" width="100%" alt="Railworld Studio: ein Netzplan wartet auf Freigabe">
+
+## Railworld Studio herunterladen
+
+Unter [Releases](https://github.com/Phyroks/railworld/releases/tag/railworld-studio-latest): `.dmg` für macOS
+(Apple Silicon), `.msi` oder `.exe` für Windows, `.deb` oder `.AppImage` für Linux. Die App ist nicht signiert:
+macOS fragt beim ersten Start einmal nach (Rechtsklick → Öffnen), Windows SmartScreen ebenso (Weitere
+Informationen → Trotzdem ausführen). In den Einstellungen gibt man den Ordner mit den Mods für Minecraft 1.21.1
+NeoForge an und, falls nötig, Java 21.
+
+## Bilder
+
+| | |
+|---|---|
+| <img src="assets/railworld/gallery/bogenbruecke.jpg" alt="Stabbogenbrücke der Schnellfahrstrecke über einen Fluss"> | <img src="assets/railworld/gallery/ueberholbahnhof.jpg" alt="Überholbahnhof mit Quertragwerken"> |
+| Stabbogenbrücke der Schnellfahrstrecke | Überholbahnhof mit Quertragwerken und fester Fahrbahn |
+| <img src="assets/railworld/gallery/bahnhof.jpg" alt="Bahnhof mit Bahnsteigdächern"> | <img src="assets/railworld/gallery/fachwerkbruecke.jpg" alt="Fachwerkbrücke auf Stahlpfeilern"> |
+| Bahnhof mit Bahnsteigen und Dächern | Fachwerkbrücke über ein Tal |
+| <img src="assets/railworld/gallery/betonviadukt.jpg" alt="Betonviadukt"> | <img src="assets/railworld/gallery/laermschutz.jpg" alt="Hauptstrecke mit Lärmschutzwand und Oberleitung"> |
+| Betonviadukt mit Oberleitung | Lärmschutzwand an der Hauptstrecke |
 
 ## Teile
 

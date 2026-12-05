@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Railworld banner</title>
+<!-- The README's banner, rendered to banner.png at 1280 × 400 (twice for sharpness):
+     sh shot.sh banner.html banner.png. The app's look: dark stone, a red glow, pixel type, a track across. -->
+<link rel="stylesheet" href="../../railworld-studio/ui/fonts/fonts.css">
+<style>
+  html, body { margin: 0; width: 1280px; height: 400px; overflow: hidden; background: #0c0c0e; }
+  .banner {
+    position: relative; width: 1280px; height: 400px; overflow: hidden;
+    background:
+      radial-gradient(520px 300px at 78% 40%, rgba(190, 24, 30, .42), transparent 70%),
+      radial-gradient(700px 420px at 8% 0%, rgba(92, 11, 14, .7), transparent 70%),
+      #0c0c0e;
+  }
+  /* A track across the bottom: red sleepers, two rails, drawn in hard pixels. */
+  .track { position: absolute; left: 0; right: 0; bottom: 34px; height: 64px; }
+  .track .sleepers {
+    position: absolute; inset: 0;
+    background: repeating-linear-gradient(90deg, #b3161b 0 20px, #5c0b0e 20px 24px, transparent 24px 44px);
+  }
+  .track .rail { position: absolute; left: 0; right: 0; height: 8px; background: #d8d8de; box-shadow: 0 4px 0 #8a8a94; }
+  .track .rail.a { top: 10px; }
+  .track .rail.b { bottom: 14px; }
+  .ballast { position: absolute; left: 0; right: 0; bottom: 0; height: 34px; background:
+    repeating-linear-gradient(90deg, #26262c 0 6px, #1d1d22 6px 10px, #2c2c33 10px 14px, #222227 14px 20px); }
+  .icon { position: absolute; left: 88px; top: 70px; width: 160px; height: 160px; image-rendering: pixelated; }
+  .text { position: absolute; left: 290px; top: 74px; }
+  .kicker { font: 400 16px/1 "Silkscreen", monospace; letter-spacing: .32em; color: #e0262b; text-transform: uppercase; }
+  h1 { margin: 14px 0 0; font: 700 112px/0.95 "Pixelify Sans", sans-serif; color: #f2f2f3; letter-spacing: .01em;
+       text-shadow: 6px 6px 0 #000; }
+  .tag { margin-top: 18px; font: 500 24px/1.3 "Inter", sans-serif; color: #c9c9d1; }
+  /* A lit redstone lamp on the right, as on the icon. */
+  .lamp { position: absolute; right: 120px; top: 92px; width: 72px; height: 72px; background: #ffb03a;
+    box-shadow: inset 0 0 0 9px #3a240e, 0 0 60px rgba(255, 176, 58, .55); }
+  .lamp::after { content: ""; position: absolute; left: 24px; top: 24px; width: 18px; height: 18px; background: #ffe296;
+    box-shadow: 9px 0 0 #ffe296, 0 9px 0 #ffe296; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <img class="icon" src="../../railworld-studio/icons/icon.png" alt="">
+    <div class="text">
+      <div class="kicker">Minecraft 1.21.1 · NeoForge · Create</div>
+      <h1>Railworld</h1>
+      <div class="tag">Welten mit realistischem Bahnnetz, auf Knopfdruck geplant und gebaut</div>
+    </div>
+    <div class="lamp"></div>
+    <div class="track"><div class="sleepers"></div><div class="rail a"></div><div class="rail b"></div></div>
+    <div class="ballast"></div>
+  </div>
+</body>
+</html>
