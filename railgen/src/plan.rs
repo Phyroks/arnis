@@ -657,7 +657,10 @@ fn cell(v: f64) -> i32 {
 /// Marks the lattice cells along `pts` as taken, the ends left free: there the line meets its
 /// station, and the next line leaves it.
 fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
-    let ends = 4 * CELL as usize;
+    // Only the last cell before a station stays free, for the next line to join there. With four cells free, the
+    // next leg of the same line, looping back out of a station it had to turn sharply at, passed under the end of
+    // the one before three blocks lower: no train fits under that, and the end is level, so it cannot be raised.
+    let ends = CELL as usize;
     for p in pts[ends..pts.len() - ends].iter().step_by(8) {
         for dx in -CLEAR..=CLEAR {
             for dz in -CLEAR..=CLEAR {
@@ -757,7 +760,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     boxes.extend(middle.iter().map(|site| station::footprint(site.at, site.along, false)));
 
     // The high-speed line first: it takes the straightest way, the local lines keep clear of it.
-    let fast = fast_line(s, port_of(0, 1.0), port_of(1, 1.0), &boxes, o.fast_stations, &mut summary.notes);
+    let mut fast = fast_line(s, port_of(0, 1.0), port_of(1, 1.0), &boxes, o.fast_stations, &mut summary.notes);
     if let Err(e) = &fast {
         summary.notes.push(format!("no high-speed line: {e}"));
     }
@@ -1111,6 +1114,26 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     w.slab = false;
     w.ballast_between();
 
+    // Where two lines cross, one passes over the other with room for a train and its overhead line under it.
+    {
+        let mut all: Vec<(&[V2], &mut Profile, f64)> = Vec::new();
+        if let Ok((legs, _)) = &mut fast {
+            for (pts, prof) in legs.iter_mut() {
+                all.push((&pts[..], prof, FAST.grade));
+            }
+        }
+        for (n, _, legs) in lines.iter_mut() {
+            for (pts, prof) in legs.iter_mut() {
+                all.push((&pts[..], prof, classes[*n].grade));
+            }
+        }
+        for b in branches.iter_mut() {
+            let (pts, prof) = &mut b.leg;
+            all.push((&pts[..], prof, BRANCH.grade));
+        }
+        separate(&mut all, &mut summary.notes);
+    }
+
     let towns: Vec<V2> = found.iter().map(|site| site.at).collect();
     if let Ok((legs, _)) = &fast {
         let [first, last] = [0, 1].map(|k| terminus_ports[k][1].as_ref().unwrap());
@@ -1160,6 +1183,106 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
     }
     buffers(&mut net);
     Ok((net, w, summary))
+}
+
+/// Height from the lower line's rails to the upper's where two lines cross: a train, its overhead line and the
+/// bridge's deck.
+const CROSSING_CLEAR: f64 = 10.0;
+/// How far from a crossing, across the lower line, the upper line keeps that height: the lower line's bed and its
+/// masts beside it.
+const CROSSING_WIDTH: f64 = works::BED + 4.0;
+
+/// Makes every crossing of two lines one over the other with `CROSSING_CLEAR` between their rails: the line that
+/// moves least is raised or lowered there, as steeply as it may, and bridges the other. Lines meeting at a station
+/// run side by side, not across, and are left alone; a crossing too close to a station to move either line there is
+/// noted.
+fn separate(all: &mut [(&[V2], &mut Profile, f64)], notes: &mut Vec<String>) {
+    // Every point by its cell of 4 blocks, to find the points of other lines near one.
+    let key = |p: V2| ((p.x / 4.0).floor() as i32, (p.z / 4.0).floor() as i32);
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (k, (pts, _, _)) in all.iter().enumerate() {
+        for (i, &p) in pts.iter().enumerate() {
+            grid.entry(key(p)).or_default().push((k, i));
+        }
+    }
+    let heading = |pts: &[V2], i: usize| pts[(i + 3).min(pts.len() - 1)].sub(pts[i.saturating_sub(3)]).norm();
+    // The crossings, each once: a pair of lines and where on each they meet, with the sine of their angle.
+    let mut crossings: Vec<(usize, usize, usize, usize, f64)> = Vec::new();
+    for (a, (pts, _, _)) in all.iter().enumerate() {
+        for (i, &p) in pts.iter().enumerate() {
+            let (cx, cz) = key(p);
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    for &(b, j) in grid.get(&(cx + dx, cz + dz)).into_iter().flatten() {
+                        if b <= a || all[b].0[j].sub(p).len() > 1.0 {
+                            continue;
+                        }
+                        let sine = heading(pts, i).cross(heading(all[b].0, j)).abs();
+                        // Side by side into a station, or one line joining another: no crossing.
+                        if sine < 0.3 {
+                            continue;
+                        }
+                        let near = crossings.iter().any(|&(ca, ci, cb, cj, _)| ca == a && cb == b && ci.abs_diff(i) < 40 && cj.abs_diff(j) < 40);
+                        if !near {
+                            crossings.push((a, i, b, j, sine));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // RAILGEN_NEAR=x,z: every line passing within 40 blocks of there, nearest point and height.
+    if let Some((x, z)) = std::env::var("RAILGEN_NEAR").ok().and_then(|v| v.split_once(',').and_then(|(x, z)| Some((x.parse::<f64>().ok()?, z.parse::<f64>().ok()?)))) {
+        let at = V2::new(x, z);
+        for (k, (pts, prof, _)) in all.iter().enumerate() {
+            if let Some((i, d)) = pts.iter().enumerate().map(|(i, p)| (i, p.sub(at).len())).min_by(|a, b| a.1.total_cmp(&b.1)) {
+                if d < 40.0 {
+                    eprintln!("near: leg {k} of {} points, point {i} at {:.0} {:.0}, {d:.1} away, height {:.1}", pts.len(), pts[i].x, pts[i].z, prof.y[i]);
+                }
+            }
+        }
+    }
+    if std::env::var("RAILGEN_DEBUG").is_ok() {
+        for &(a, i, b, j, sine) in &crossings {
+            let p = all[a].0[i];
+            eprintln!("crossing at {:.0} {:.0}: heights {:.1} and {:.1}, angle sine {sine:.2}", p.x, p.z, all[a].1.y[i], all[b].1.y[j]);
+        }
+    }
+    for (a, i, b, j, sine) in crossings {
+        let (ya, yb) = (all[a].1.y[i], all[b].1.y[j]);
+        if (ya - yb).abs() >= CROSSING_CLEAR {
+            // Far enough apart already; the upper still bridges the lower.
+            let (up, at) = if ya > yb { (a, i) } else { (b, j) };
+            let half = (CROSSING_WIDTH / sine).ceil() as usize;
+            if all[up].1.y[at] - all[up].1.ground[at] > 0.0 {
+                all[up].1.bridge(at.saturating_sub(half), at + half);
+            }
+            continue;
+        }
+        // Raise the upper line, or lower the lower one, whichever moves less; the other where the first cannot.
+        let (up, ui, down, di) = if ya >= yb { (a, i, b, j) } else { (b, j, a, i) };
+        let (high, low) = (all[up].1.y[ui], all[down].1.y[di]);
+        let half = (CROSSING_WIDTH / sine).ceil() as usize;
+        let need = CROSSING_CLEAR - (high - low);
+        let raise = |all: &mut [(&[V2], &mut Profile, f64)]| {
+            let step = all[up].2;
+            all[up].1.bend(ui, half, low + CROSSING_CLEAR, true, step)
+        };
+        let lower = |all: &mut [(&[V2], &mut Profile, f64)]| {
+            let step = all[down].2;
+            all[down].1.bend(di, half, high - CROSSING_CLEAR, false, step)
+        };
+        // Lowering the lower line digs a cut, raising the upper builds a bridge: the bridge first, unless the
+        // lower line runs high over the ground anyway.
+        let lower_first = all[down].1.y[di] - all[down].1.ground[di] > need;
+        let done = if lower_first { lower(all) || raise(all) } else { raise(all) || lower(all) };
+        if done {
+            all[up].1.bridge(ui.saturating_sub(half), ui + half);
+        } else {
+            let p = all[a].0[i];
+            notes.push(format!("lines cross at {:.0} {:.0} only {:.0} blocks apart in height: too close to a station to part them", p.x, p.z, (ya - yb).abs()));
+        }
+    }
 }
 
 /// Where a branch line leaves the rest of the network: a local line's station (the line and the
@@ -1300,6 +1423,31 @@ mod tests {
 
     fn has(tags: &crate::net::Tags, key: &str) -> bool {
         tags.iter().any(|(k, _)| *k == key)
+    }
+
+    #[test]
+    fn two_lines_crossing_level_are_parted() {
+        let s = Survey::synthetic(4096, 8);
+        // One east-west, one north-south, crossing at the middle, both at about the same height.
+        let a: Vec<V2> = (0..1200).map(|i| V2::new(-600.0 + i as f64, 200.0)).collect();
+        let b: Vec<V2> = (0..1200).map(|i| V2::new(0.0, -400.0 + i as f64)).collect();
+        let mut pa = line::profile(&s, &a, 80.0, 80.0, 0.03, 48).unwrap();
+        let mut pb = line::profile(&s, &b, 82.0, 82.0, 0.03, 48).unwrap();
+        let (ia, ib) = (600, 600);
+        assert!((pa.y[ia] - pb.y[ib]).abs() < CROSSING_CLEAR, "the test needs lines close in height");
+        let mut notes = Vec::new();
+        {
+            let mut all: Vec<(&[V2], &mut Profile, f64)> = vec![(&a[..], &mut pa, 0.03), (&b[..], &mut pb, 0.03)];
+            separate(&mut all, &mut notes);
+        }
+        assert!(notes.is_empty(), "{notes:?}");
+        let apart = (pa.y[ia] - pb.y[ib]).abs();
+        assert!(apart >= CROSSING_CLEAR - 1e-6, "{apart}");
+        let upper = if pa.y[ia] > pb.y[ib] { &pa } else { &pb };
+        assert_eq!(upper.kind[600], Kind::Bridge);
+        for p in [&pa, &pb] {
+            assert!(p.steepest() <= 0.03 + 1e-9, "{}", p.steepest());
+        }
     }
 
     #[test]

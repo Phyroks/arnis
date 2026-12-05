@@ -183,6 +183,43 @@ pub fn profile(s: &Survey, pts: &[V2], h0: f64, h1: f64, grade: f64, window: usi
     y[..LEAD - 2 * reach].fill(h0);
     y[n - (LEAD - 2 * reach)..].fill(h1);
 
+    let kind = classify(&y, &ground, &wet);
+    Ok(Profile { y, kind, ground, wet })
+}
+
+impl Profile {
+    /// Bends the line at point `at` to at least (`up`) or at most height `h` over `half` points either side, and
+    /// beyond them back to its course no steeper than `step` a point: so one line passes over another with room
+    /// under it. Leaves the line as it was and answers false where its ends at the stations would have to move.
+    pub fn bend(&mut self, at: usize, half: usize, h: f64, up: bool, step: f64) -> bool {
+        let n = self.y.len();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let off = (i.abs_diff(at).saturating_sub(half)) as f64 * step;
+                if up { self.y[i].max(h - off) } else { self.y[i].min(h + off) }
+            })
+            .collect();
+        if (0..LEAD).chain(n - LEAD..n).any(|i| (y[i] - self.y[i]).abs() > 1e-6) {
+            return false;
+        }
+        self.y = y;
+        self.kind = classify(&self.y, &self.ground, &self.wet);
+        true
+    }
+
+    /// Makes points `from..=to` a bridge (over another line), within the open ends at the stations.
+    pub fn bridge(&mut self, from: usize, to: usize) {
+        let n = self.y.len();
+        for i in from.max(LEAD)..=to.min(n - LEAD - 1) {
+            self.kind[i] = Kind::Bridge;
+        }
+    }
+}
+
+/// What a line is at each point, by how far it lies over or under the ground: open, bridge or tunnel, with bridges
+/// over short gaps joined, and bridges and tunnels too short to build left open (a brook still gets its bridge).
+fn classify(y: &[f64], ground: &[f64], wet: &[bool]) -> Vec<Kind> {
+    let n = y.len();
     let mut kind: Vec<Kind> = (0..n)
         .map(|i| {
             let over = y[i] - ground[i];
@@ -219,7 +256,7 @@ pub fn profile(s: &Survey, pts: &[V2], h0: f64, h1: f64, grade: f64, window: usi
             kind[a..=b].fill(Kind::Open);
         }
     }
-    Ok(Profile { y, kind, ground, wet })
+    kind
 }
 
 #[cfg(test)]
