@@ -1,0 +1,265 @@
+//! A NeoForge server for one job: installed once into a cache, set up per job with its own world, ports and mods,
+//! started as a child process and driven over RCON, its log read for what it reports.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const NEOFORGE: &str = "21.1.219";
+const RCON_PASSWORD: &str = "railworld";
+/// Lines in the log that mean the server will not get any further.
+const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Caught exception in thread \"Server thread\"", "Crash report saved"];
+
+/// The NeoForge server installed in `cache`, installed there first if it is not yet.
+pub fn install(cache: &Path, java: &str, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    let dir = cache.join(format!("neoforge-{NEOFORGE}"));
+    if dir.join("run.sh").exists() {
+        return Ok(dir);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let installer = dir.join("installer.jar");
+    let url = format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{NEOFORGE}/neoforge-{NEOFORGE}-installer.jar");
+    log(&format!("downloading NeoForge {NEOFORGE}"));
+    let mut body = Vec::new();
+    ureq::get(&url).call().map_err(|e| format!("{url}: {e}"))?.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+    std::fs::write(&installer, body).map_err(|e| e.to_string())?;
+    log("installing the server");
+    let status = Command::new(java)
+        .args(["-jar", "installer.jar", "--install-server", "."])
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("{java}: {e}"))?;
+    let _ = std::fs::remove_file(&installer);
+    if !status.success() || !dir.join("run.sh").exists() {
+        return Err(format!("the NeoForge installer failed ({status})"));
+    }
+    Ok(dir)
+}
+
+/// The vanilla Minecraft jar with the game's data files, inside an installed server.
+pub fn vanilla_jar(server: &Path) -> Result<PathBuf, String> {
+    let root = server.join("libraries/net/minecraft/server");
+    for version in std::fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))?.flatten() {
+        for file in std::fs::read_dir(version.path()).into_iter().flatten().flatten() {
+            if file.file_name().to_string_lossy().ends_with("-extra.jar") {
+                return Ok(file.path());
+            }
+        }
+    }
+    Err(format!("no Minecraft jar with data files under {}", root.display()))
+}
+
+/// What a job's server needs: where it runs, its world's seed, memory and the mods to load.
+pub struct Setup<'a> {
+    pub installed: &'a Path,
+    pub dir: &'a Path,
+    pub seed: i64,
+    pub memory_gb: u32,
+    pub mods: &'a Path,
+}
+
+pub struct Ports {
+    pub game: u16,
+    pub rcon: u16,
+}
+
+/// Prepares `setup.dir` to run the installed server: its libraries shared, its own settings, ports and mods.
+pub fn prepare(setup: &Setup) -> Result<Ports, String> {
+    let dir = setup.dir;
+    std::fs::create_dir_all(dir.join("mods")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let libraries = dir.join("libraries");
+    if !libraries.exists() {
+        link(&setup.installed.join("libraries"), &libraries)?;
+    }
+    for file in ["run.sh", "run.bat"] {
+        if setup.installed.join(file).exists() {
+            std::fs::copy(setup.installed.join(file), dir.join(file)).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut jars = 0;
+    for entry in std::fs::read_dir(setup.mods).map_err(|e| format!("mods folder {}: {e}", setup.mods.display()))?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "jar") {
+            std::fs::copy(entry.path(), dir.join("mods").join(entry.file_name())).map_err(|e| e.to_string())?;
+            jars += 1;
+        }
+    }
+    if jars == 0 {
+        return Err(format!("no mods in {}", setup.mods.display()));
+    }
+    let ports = Ports { game: free_port()?, rcon: free_port()? };
+    let properties = format!(
+        "level-seed={}\nlevel-type=minecraft\\:large_biomes\nlevel-name=world\nserver-port={}\nenable-rcon=true\nrcon.port={}\n\
+         rcon.password={RCON_PASSWORD}\nonline-mode=false\nspawn-protection=0\nmax-tick-time=-1\nview-distance=6\n\
+         simulation-distance=4\nspawn-monsters=false\ngenerate-structures=true\nmotd=railworld\n",
+        setup.seed, ports.game, ports.rcon
+    );
+    std::fs::write(dir.join("server.properties"), properties).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("eula.txt"), "eula=true\n").map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("user_jvm_args.txt"), format!("-Xmx{}G\n", setup.memory_gb)).map_err(|e| e.to_string())?;
+    Ok(ports)
+}
+
+#[cfg(unix)]
+fn link(from: &Path, to: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+#[cfg(windows)]
+fn link(from: &Path, to: &Path) -> Result<(), String> {
+    std::os::windows::fs::symlink_dir(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+}
+
+/// A running server: its process, its log, and RCON once it is up.
+pub struct Server {
+    child: Child,
+    log: PathBuf,
+    rcon: Option<Rcon>,
+    rcon_port: u16,
+    /// How far into the log lines were already read for markers.
+    read_to: u64,
+}
+
+impl Server {
+    pub fn start(dir: &Path, java: &str, ports: &Ports) -> Result<Server, String> {
+        let log = dir.join("server.log");
+        let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+        let err = out.try_clone().map_err(|e| e.to_string())?;
+        // run.sh only adds the arguments files to java; calling java directly works the same on every system.
+        let args = std::fs::read_to_string(dir.join("run.sh")).map_err(|e| e.to_string())?;
+        let unix_args = args
+            .split_whitespace()
+            .find(|a| a.starts_with("@libraries/") && a.ends_with("unix_args.txt"))
+            .ok_or("run.sh names no arguments file")?
+            .to_string();
+        let child = Command::new(java)
+            .args(["@user_jvm_args.txt", &unix_args, "nogui"])
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("{java}: {e}"))?;
+        Ok(Server { child, log, rcon: None, rcon_port: ports.rcon, read_to: 0 })
+    }
+
+    /// Waits until a log line contains `marker`, giving every new line to `line`; fails on a fatal line, when
+    /// the server exits, or after `timeout`. Returns the line found.
+    pub fn wait_for(&mut self, marker: &str, timeout: Duration, line: &mut dyn FnMut(&str)) -> Result<String, String> {
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read(&self.log).map_err(|e| e.to_string())?;
+            let new = &text[(self.read_to as usize).min(text.len())..];
+            // Only whole lines; a half written one is read again next time.
+            for raw in new.split_inclusive(|&b| b == b'\n').filter(|l| l.ends_with(b"\n")) {
+                self.read_to += raw.len() as u64;
+                let l = String::from_utf8_lossy(raw);
+                let l = l.trim_end();
+                line(l);
+                if FATAL.iter().any(|f| l.contains(f)) {
+                    return Err(format!("the server failed: {}", l.trim()));
+                }
+                if l.contains(marker) {
+                    return Ok(l.to_string());
+                }
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("the server stopped ({status}) before \"{marker}\""));
+            }
+            if start.elapsed() > timeout {
+                return Err(format!("no \"{marker}\" from the server within {} minutes", timeout.as_secs() / 60));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    pub fn command(&mut self, command: &str) -> Result<String, String> {
+        if self.rcon.is_none() {
+            self.rcon = Some(Rcon::connect(self.rcon_port)?);
+        }
+        self.rcon.as_mut().unwrap().run(command)
+    }
+
+    /// Saves the world and stops the server, waiting for it to exit.
+    pub fn stop(mut self, line: &mut dyn FnMut(&str)) -> Result<(), String> {
+        self.command("save-all flush")?;
+        self.wait_for("Saved the game", Duration::from_secs(600), line)?;
+        let _ = self.command("stop");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(300) {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let _ = self.child.kill();
+        Err("the server did not stop within 5 minutes".into())
+    }
+}
+
+impl Drop for Server {
+    /// A job that fails leaves no server running.
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            if let Some(stdin) = self.child.stdin.as_mut() {
+                let _ = stdin.write_all(b"stop\n");
+            }
+            for _ in 0..60 {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let _ = self.child.kill();
+        }
+    }
+}
+
+/// Minecraft's remote console.
+struct Rcon {
+    stream: TcpStream,
+    next: i32,
+}
+
+impl Rcon {
+    fn connect(port: u16) -> Result<Rcon, String> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("RCON on port {port}: {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(900))).map_err(|e| e.to_string())?;
+        let mut rcon = Rcon { stream, next: 1 };
+        let (id, _) = rcon.send(3, RCON_PASSWORD)?;
+        if id == -1 {
+            return Err("RCON refused the password".into());
+        }
+        Ok(rcon)
+    }
+
+    fn run(&mut self, command: &str) -> Result<String, String> {
+        Ok(self.send(2, command)?.1)
+    }
+
+    fn send(&mut self, kind: i32, body: &str) -> Result<(i32, String), String> {
+        let id = self.next;
+        self.next += 1;
+        let mut packet = Vec::with_capacity(body.len() + 14);
+        packet.extend_from_slice(&((body.len() + 10) as i32).to_le_bytes());
+        packet.extend_from_slice(&id.to_le_bytes());
+        packet.extend_from_slice(&kind.to_le_bytes());
+        packet.extend_from_slice(body.as_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        self.stream.write_all(&packet).map_err(|e| format!("RCON: {e}"))?;
+        let mut size = [0u8; 4];
+        self.stream.read_exact(&mut size).map_err(|e| format!("RCON: {e}"))?;
+        let mut data = vec![0u8; i32::from_le_bytes(size).max(10) as usize];
+        self.stream.read_exact(&mut data).map_err(|e| format!("RCON: {e}"))?;
+        let got = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        Ok((got, String::from_utf8_lossy(&data[8..data.len() - 2]).to_string()))
+    }
+}

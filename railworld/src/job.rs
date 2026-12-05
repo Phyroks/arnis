@@ -1,0 +1,243 @@
+//! One world to generate: its parameters, the steps it goes through and its status, kept in `job.json` in its
+//! folder so that whoever started it (the command line, later the app) can follow it.
+
+use crate::{datapack, server};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What the world is to be like.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Params {
+    pub name: String,
+    pub seed: i64,
+    /// Half the side of the surveyed square around 0 0, in blocks: the network stays in it.
+    pub size: u32,
+    /// Distance between surveyed points.
+    pub survey_step: u32,
+    pub stations: u32,
+    /// Least distance between two stations, in blocks.
+    pub spacing: u32,
+    /// Branch lines ending beyond the main network.
+    pub branches: u32,
+    /// The server's memory.
+    pub memory_gb: u32,
+}
+
+/// Where and with what jobs run.
+pub struct Env {
+    pub root: PathBuf,
+    pub java: String,
+    pub mods: PathBuf,
+    pub railgen: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step {
+    pub name: String,
+    pub state: State,
+    /// Percent, where the step reports it.
+    pub progress: Option<u32>,
+    /// What came of it, or why it failed.
+    pub detail: Option<String>,
+    pub started: Option<u64>,
+    pub finished: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub id: String,
+    pub params: Params,
+    pub state: State,
+    pub steps: Vec<Step>,
+    pub error: Option<String>,
+    /// The world as a zip and the mods to play it with, once done.
+    pub world_zip: Option<PathBuf>,
+    pub mods: Option<PathBuf>,
+}
+
+/// The steps in order: (name, what is shown while it runs).
+pub const STEPS: [&str; 8] = ["server", "survey", "plan", "works", "tracks", "signals", "catenary", "package"];
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Status {
+    pub fn new(id: String, params: Params) -> Status {
+        let steps = STEPS
+            .iter()
+            .map(|n| Step { name: n.to_string(), state: State::Waiting, progress: None, detail: None, started: None, finished: None })
+            .collect();
+        Status { id, params, state: State::Waiting, steps, error: None, world_zip: None, mods: None }
+    }
+
+    pub fn load(dir: &Path) -> Result<Status, String> {
+        let text = std::fs::read_to_string(dir.join("job.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    fn save(&self, dir: &Path) {
+        // Written beside and moved over, so a reader never sees half a file.
+        let tmp = dir.join("job.json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap()).is_ok() {
+            let _ = std::fs::rename(tmp, dir.join("job.json"));
+        }
+    }
+}
+
+/// Runs the job in `dir` (made by the caller, with its job.json) to its end; the status is kept up to date there.
+pub fn run(dir: &Path, env: &Env) -> Result<(), String> {
+    let mut status = Status::load(dir)?;
+    status.state = State::Running;
+    status.save(dir);
+    let mut job = Job { dir: dir.to_path_buf(), status, step: 0 };
+    let result = job.steps(env);
+    match &result {
+        Ok(()) => job.status.state = State::Done,
+        Err(e) => {
+            job.status.state = State::Failed;
+            job.status.error = Some(e.clone());
+            let step = &mut job.status.steps[job.step];
+            step.state = State::Failed;
+            step.detail = Some(e.clone());
+            step.finished = Some(now());
+        }
+    }
+    job.status.save(dir);
+    result
+}
+
+struct Job {
+    dir: PathBuf,
+    status: Status,
+    /// The step under way.
+    step: usize,
+}
+
+impl Job {
+    fn begin(&mut self, name: &str) {
+        self.step = STEPS.iter().position(|s| *s == name).unwrap();
+        let step = &mut self.status.steps[self.step];
+        step.state = State::Running;
+        step.started = Some(now());
+        self.status.save(&self.dir);
+    }
+
+    fn end(&mut self, detail: impl Into<String>) {
+        let step = &mut self.status.steps[self.step];
+        step.state = State::Done;
+        step.progress = Some(100);
+        step.detail = Some(detail.into());
+        step.finished = Some(now());
+        self.status.save(&self.dir);
+    }
+
+    /// Takes a server log line: a percentage in it is the step's progress.
+    fn line(&mut self, line: &str) {
+        let Some(at) = line.rfind('%') else { return };
+        let digits: String = line[..at].trim_end().chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(percent) = digits.chars().rev().collect::<String>().parse::<u32>() {
+            let step = &mut self.status.steps[self.step];
+            if percent <= 100 && step.progress != Some(percent) {
+                step.progress = Some(percent);
+                self.status.save(&self.dir);
+            }
+        }
+    }
+
+    /// Waits for `marker` in the server's log, the job's progress following the log meanwhile.
+    fn wait(&mut self, server: &mut server::Server, marker: &str, hours: u64) -> Result<String, String> {
+        server.wait_for(marker, Duration::from_secs(hours * 3600), &mut |l| self.line(l)).map(|l| message(&l))
+    }
+
+    fn steps(&mut self, env: &Env) -> Result<(), String> {
+        let p = self.status.params.clone();
+        let server_dir = self.dir.join("server");
+        let world = server_dir.join("world");
+
+        self.begin("server");
+        let installed = server::install(&env.root.join("cache"), &env.java, &mut |_| {})?;
+        let ports = server::prepare(&server::Setup {
+            installed: &installed,
+            dir: &server_dir,
+            seed: p.seed,
+            memory_gb: p.memory_gb,
+            mods: &env.mods,
+        })?;
+        // Before the first start, so the world is created with it.
+        datapack::write(&server::vanilla_jar(&installed)?, &world.join("datapacks").join(datapack::NAME))?;
+        let mut srv = server::Server::start(&server_dir, &env.java, &ports)?;
+        self.wait(&mut srv, "Done (", 1)?;
+        self.end(format!("NeoForge {} on port {}, seed {}", server::NEOFORGE, ports.game, p.seed));
+
+        self.begin("survey");
+        srv.command(&format!("execute positioned 0 100 0 run cor survey {} {}", p.size, p.survey_step))?;
+        let done = self.wait(&mut srv, "Survey done", 6)?;
+        self.end(done);
+
+        self.begin("plan");
+        let mut railgen = std::process::Command::new(&env.railgen);
+        railgen.arg(&world).args(["--stations", &p.stations.to_string(), "--spacing", &p.spacing.to_string()]);
+        // railgen takes only a positive number of branch lines; none is its default.
+        if p.branches > 0 {
+            railgen.args(["--branches", &p.branches.to_string()]);
+        }
+        let out = railgen.output().map_err(|e| format!("{}: {e}", env.railgen.display()))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        std::fs::write(self.dir.join("plan.txt"), &text).map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("railgen: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed")));
+        }
+        self.end(text.lines().last().unwrap_or("").to_string());
+
+        for (step, command, marker, hours) in [
+            ("works", "cor works", "Rail works done", 12),
+            ("tracks", "cor import arnis", "connections laid", 6),
+            ("signals", "cmr signals arnis", "announcing the next", 6),
+            ("catenary", "cor catenary", "Overhead line done", 6),
+        ] {
+            self.begin(step);
+            srv.command(command)?;
+            let done = self.wait(&mut srv, marker, hours)?;
+            self.end(done);
+            if step == "tracks" {
+                // Create joins the laid track into its graph over the next ticks; signals need it there.
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+
+        self.begin("package");
+        srv.stop(&mut |_| {})?;
+        let out_dir = self.dir.join("out");
+        std::fs::create_dir_all(out_dir.join("mods")).map_err(|e| e.to_string())?;
+        let zip_path = out_dir.join(format!("{}.zip", p.name));
+        crate::pack::zip_world(&world, &p.name, &zip_path)?;
+        for entry in std::fs::read_dir(server_dir.join("mods")).map_err(|e| e.to_string())?.flatten() {
+            std::fs::copy(entry.path(), out_dir.join("mods").join(entry.file_name())).map_err(|e| e.to_string())?;
+        }
+        self.status.world_zip = Some(zip_path.clone());
+        self.status.mods = Some(out_dir.join("mods"));
+        let size = std::fs::metadata(&zip_path).map(|m| m.len() / (1 << 20)).unwrap_or(0);
+        self.end(format!("{} ({size} MB) and the mods for Minecraft 1.21.1 with NeoForge {}", zip_path.display(), server::NEOFORGE));
+        Ok(())
+    }
+}
+
+/// A log line without its time, thread and logger: what the mod said.
+fn message(line: &str) -> String {
+    let line = line.trim();
+    match line.rfind("]: ") {
+        Some(at) => line[at + 3..].to_string(),
+        None => line.to_string(),
+    }
+}
