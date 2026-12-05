@@ -211,9 +211,11 @@ impl Job {
         self.status.save(&self.dir);
     }
 
-    /// Takes a server log line: a percentage in it is the step's progress.
+    /// Takes a server log line of the mods' progress: its first percentage is the step's progress (a later one may be
+    /// the memory in use).
     fn line(&mut self, line: &str) {
-        let Some(at) = line.rfind('%') else { return };
+        let progress = ["terrain survey", "rail works", "arnis import", "overhead line"].iter().any(|k| line.contains(k));
+        let Some(at) = line.find('%').filter(|_| progress) else { return };
         let digits: String = line[..at].trim_end().chars().rev().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(percent) = digits.chars().rev().collect::<String>().parse::<u32>() {
             let step = &mut self.status.steps[self.step];
