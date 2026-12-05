@@ -22,17 +22,6 @@ macOS fragt beim ersten Start einmal nach (Rechtsklick → Öffnen), Windows Sma
 Informationen → Trotzdem ausführen). In den Einstellungen gibt man den Ordner mit den Mods für Minecraft 1.21.1
 NeoForge an und, falls nötig, Java 21.
 
-## Bilder
-
-| | |
-|---|---|
-| <img src="assets/railworld/gallery/bogenbruecke.jpg" alt="Stabbogenbrücke der Schnellfahrstrecke über einen Fluss"> | <img src="assets/railworld/gallery/ueberholbahnhof.jpg" alt="Überholbahnhof mit Quertragwerken"> |
-| Stabbogenbrücke der Schnellfahrstrecke | Überholbahnhof mit Quertragwerken und fester Fahrbahn |
-| <img src="assets/railworld/gallery/bahnhof.jpg" alt="Bahnhof mit Bahnsteigdächern"> | <img src="assets/railworld/gallery/fachwerkbruecke.jpg" alt="Fachwerkbrücke auf Stahlpfeilern"> |
-| Bahnhof mit Bahnsteigen und Dächern | Fachwerkbrücke über ein Tal |
-| <img src="assets/railworld/gallery/betonviadukt.jpg" alt="Betonviadukt"> | <img src="assets/railworld/gallery/laermschutz.jpg" alt="Hauptstrecke mit Lärmschutzwand und Oberleitung"> |
-| Betonviadukt mit Oberleitung | Lärmschutzwand an der Hauptstrecke |
-
 ## Teile
 
 | Ordner | Was es ist |
