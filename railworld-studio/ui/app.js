@@ -221,8 +221,8 @@ function renderJob(job) {
   const badge = node.querySelector(".badge");
   const discarded = job.state === "failed" && job.error === "discarded";
   const cancelled = job.state === "failed" && (job.error === "cancelled" || discarded);
-  badge.textContent = discarded ? "verworfen" : cancelled ? "abgebrochen" : STATES[job.state] || job.state;
-  badge.classList.add(cancelled ? "cancelled" : job.state);
+  badge.textContent = job.cancelling ? "bricht ab …" : discarded ? "verworfen" : cancelled ? "abgebrochen" : STATES[job.state] || job.state;
+  badge.classList.add(cancelled || job.cancelling ? "cancelled" : job.state);
   if (job.state === "review") node.classList.add("review");
 
   const now = Math.floor(Date.now() / 1000);
@@ -248,7 +248,9 @@ function renderJob(job) {
   const started = job.steps[0].started;
   const finished = [...job.steps].reverse().find((s) => s.finished)?.finished;
   let detail = "";
-  if (job.state === "review") {
+  if (job.cancelling) {
+    detail = "Wird abgebrochen: der Minecraft-Server speichert die Welt und stoppt, das dauert bis zu einer Minute.";
+  } else if (job.state === "review") {
     detail = "Geplant. Der Bau wartet, bis du den Netzplan freigibst.";
   } else if (job.state === "running" && current) {
     detail = `${STEPS[current.name]}${current.progress ? " " + current.progress + " %" : ""} · seit ${duration(now - started)}`;
@@ -294,7 +296,7 @@ function renderJob(job) {
     });
     return b;
   };
-  if (job.state === "waiting" || job.state === "running" || job.state === "review") {
+  if ((job.state === "waiting" || job.state === "running" || job.state === "review") && !job.cancelling) {
     actions.append(confirmed("Abbrechen", "Wirklich abbrechen?", "cancel", async () => {
       await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/cancel`, body: null });
       await refresh();

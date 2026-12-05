@@ -164,6 +164,15 @@ fn error(code: u16, message: impl Into<String>) -> Reply {
     Reply::Json(code, json!({"error": message.into()}))
 }
 
+/// A job's status as answered: with `cancelling` while a cancelled job still stops its server, which saves the world
+/// first and takes up to a minute; without it the job would look as if the cancel had not been heard.
+fn shown(dir: &Path, status: Status) -> serde_json::Value {
+    let cancelling = status.state == State::Running && dir.join(job::CANCEL).exists();
+    let mut value = serde_json::to_value(status).unwrap();
+    value["cancelling"] = json!(cancelling);
+    value
+}
+
 /// Held while a Modrinth pack or a server zip is being made.
 static PACKING: Mutex<()> = Mutex::new(());
 
@@ -233,8 +242,7 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
             let list: Vec<serde_json::Value> = ids(&env.root)
                 .iter()
                 .rev()
-                .filter_map(|id| Status::load(&jobs.join(id)).ok())
-                .map(|s| serde_json::to_value(s).unwrap())
+                .filter_map(|id| Some(shown(&jobs.join(id), Status::load(&jobs.join(id)).ok()?)))
                 .collect();
             Reply::Json(200, json!(list))
         }
@@ -256,7 +264,7 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
                 Err(e) => error(400, e),
             }
         }
-        (Method::Get, ["jobs", id]) if valid(id) => Reply::Json(200, serde_json::to_value(Status::load(&jobs.join(id)).unwrap()).unwrap()),
+        (Method::Get, ["jobs", id]) if valid(id) => Reply::Json(200, shown(&jobs.join(id), Status::load(&jobs.join(id)).unwrap())),
         (Method::Post, ["jobs", id, "cancel"]) if valid(id) => {
             let dir = jobs.join(id);
             // A job still waiting is taken out of the queue at once; one running stops within seconds.

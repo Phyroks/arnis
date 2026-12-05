@@ -344,10 +344,28 @@ async fn pick(folder: bool) -> Option<String> {
     picked.map(|p| p.to_string_lossy().into())
 }
 
+/// The app was first published as eu.nevercold.railworld-studio: its folder (settings, mods, worlds) moves to the
+/// one of its present name once, and the settings' paths into it move along.
+fn move_from_old_name(dir: &std::path::Path) {
+    let Some(old) = dir.parent().map(|p| p.join("eu.nevercold.railworld-studio")) else { return };
+    if dir.exists() || !old.exists() {
+        return;
+    }
+    if std::fs::rename(&old, dir).is_err() {
+        return;
+    }
+    let config = dir.join("config.json");
+    if let Ok(text) = std::fs::read_to_string(&config) {
+        let _ = std::fs::write(&config, text.replace(&*old.to_string_lossy(), &dir.to_string_lossy()));
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?.join("config.json");
+            let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+            move_from_old_name(&dir);
+            let config_path = dir.join("config.json");
             let config = std::fs::read_to_string(&config_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
