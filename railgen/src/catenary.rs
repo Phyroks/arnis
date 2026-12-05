@@ -336,6 +336,7 @@ pub fn plan(net: &Net, cols: &HashMap<(i32, i32), Col>) -> Catenary {
     join_feeders(&arms, &mut feeders);
     turnouts(&lines, &own, &wire_at, &mut spans);
     let headspans = headspans(&lines, &mut arms, &mut spans, &mut wire_at, &mut taken, &free);
+    spare_masts(&mut arms, &mut spans, &tensioners, &mut feeders, &wire_at);
     Catenary { arms, spans, tensioners, feeders, headspans }
 }
 
@@ -521,6 +522,57 @@ fn headspans(
         }
     }
     out
+}
+
+/// Under headspans the outer tracks' own masts are spared: a mast whose wire runs from a hang point
+/// on one side to one on the other hangs from the headspans alone, the wire straight from hang to
+/// hang. Not a mast that holds a tensioning device, a second wire, or another track's cantilever.
+/// A spared arm stays in the list as a hang point of no headspan, which nothing builds.
+fn spare_masts(arms: &mut [Arm], spans: &mut Vec<Span>, tensioners: &[Tensioner], feeders: &mut Vec<(usize, usize)>, wire_at: &[V2]) {
+    let anchored: std::collections::HashSet<usize> = tensioners.iter().flat_map(|t| [t.mast, t.arm]).collect();
+    let mut by_arm: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (s, span) in spans.iter().enumerate() {
+        by_arm.entry(span.a).or_default().push(s);
+        by_arm.entry(span.b).or_default().push(s);
+    }
+    let mut gone = vec![false; spans.len()];
+    let mut added: Vec<Span> = Vec::new();
+    let mut spared: Vec<usize> = Vec::new();
+    for a in 0..arms.len() {
+        if arms[a].mast == HANG || arms[a].second.is_some() || arms[a].shares || anchored.contains(&a) {
+            continue;
+        }
+        let Some(list) = by_arm.get(&a).filter(|l| l.len() == 2) else { continue };
+        let other = |s: usize| if spans[s].a == a { (spans[s].b, spans[s].ib) } else { (spans[s].a, spans[s].ia) };
+        let ((h1, i1), (h2, i2)) = (other(list[0]), other(list[1]));
+        if arms[h1].mast != HANG || arms[h2].mast != HANG || gone[list[0]] || gone[list[1]] {
+            continue;
+        }
+        // Another track's cantilever on this mast: it keeps its mast.
+        let mast = arms[a].pos;
+        let carries = arms.iter().enumerate().any(|(b, o)| {
+            b != a && o.mast != HANG && (o.pos[0] - mast[0]).abs() <= 2 && (o.pos[2] - mast[2]).abs() <= 2
+        });
+        if carries || wire_at[h1].sub(wire_at[h2]).len() > SPAN_MAX + SPAN {
+            continue;
+        }
+        gone[list[0]] = true;
+        gone[list[1]] = true;
+        added.push(Span { a: h1, ia: i1, b: h2, ib: i2 });
+        arms[a].mast = HANG;
+        spared.push(a);
+    }
+    let mut kept: Vec<Span> = spans.iter().enumerate().filter(|&(s, _)| !gone[s]).map(|(_, s)| *s).collect();
+    kept.extend(added);
+    *spans = kept;
+    // The feeder runs on past a spared mast, from the one before to the one after.
+    for a in spared {
+        let ends: Vec<usize> = feeders.iter().filter(|f| f.0 == a || f.1 == a).map(|f| if f.0 == a { f.1 } else { f.0 }).collect();
+        feeders.retain(|f| f.0 != a && f.1 != a);
+        if let [x, y] = ends[..] {
+            feeders.push((x, y));
+        }
+    }
 }
 
 /// A headspan across track `k` at its point `q`: its two masts, outside the outermost tracks
