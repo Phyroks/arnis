@@ -126,6 +126,8 @@ async function order(event) {
 // Open maps by target and job: their element moves into each new rendering of the job, so zoom and position stay.
 const maps = new Map();
 const autoOpened = new Set();
+// Buttons asking "Wirklich …?" by target, job and action, until when they ask.
+const armed = new Map();
 
 async function openMap(key, id) {
   const preview = await invoke("api", { target, method: "GET", path: `/jobs/${id}/preview.json`, body: null });
@@ -265,11 +267,35 @@ function renderJob(job) {
     });
     actions.append(b);
   };
+  // An action that asks once more in its own button before it acts; the question outlasts the list's redrawing.
+  const confirmed = (label, question, what, fn, cls) => {
+    const b = document.createElement("button");
+    const armedKey = `${target}/${job.id}/${what}`;
+    const isArmed = () => (armed.get(armedKey) || 0) > Date.now();
+    const show = () => {
+      b.textContent = isArmed() ? question : label;
+      b.className = `${cls || ""} danger${isArmed() ? " armed" : ""}`;
+    };
+    show();
+    b.addEventListener("click", async () => {
+      if (!isArmed()) {
+        armed.set(armedKey, Date.now() + 4000);
+        show();
+        setTimeout(show, 4100);
+        return;
+      }
+      armed.delete(armedKey);
+      b.disabled = true;
+      try { await fn(); } catch (e) { node.querySelector(".job-error").textContent = String(e); }
+      b.disabled = false;
+    });
+    return b;
+  };
   if (job.state === "waiting" || job.state === "running" || job.state === "review") {
-    action("Abbrechen", async () => {
+    actions.append(confirmed("Abbrechen", "Wirklich abbrechen?", "cancel", async () => {
       await invoke("api", { target, method: "POST", path: `/jobs/${job.id}/cancel`, body: null });
       await refresh();
-    }, "danger");
+    }));
   }
   const planned = job.steps.find((s) => s.name === "plan")?.state === "done";
   const key = `${target}/${job.id}`;
@@ -315,32 +341,12 @@ function renderJob(job) {
   }
   // Deleting takes the world and all it made off the disk: the button asks once more before it does.
   if (job.state !== "running") {
-    const del = document.createElement("button");
-    del.className = "ghost danger";
-    del.textContent = "Löschen";
-    let armed = null;
-    del.addEventListener("click", async () => {
-      if (!armed) {
-        del.textContent = "Wirklich löschen?";
-        del.classList.add("armed");
-        armed = setTimeout(() => {
-          armed = null;
-          del.textContent = "Löschen";
-          del.classList.remove("armed");
-        }, 4000);
-        return;
-      }
-      clearTimeout(armed);
-      del.disabled = true;
-      try {
-        await invoke("api", { target, method: "DELETE", path: `/jobs/${job.id}`, body: null });
-        maps.delete(key);
-        node.remove();
-      } catch (e) {
-        node.querySelector(".job-error").textContent = String(e);
-      }
+    const del = confirmed("Löschen", "Wirklich löschen?", "delete", async () => {
+      await invoke("api", { target, method: "DELETE", path: `/jobs/${job.id}`, body: null });
+      maps.delete(key);
+      node.remove();
       await refresh();
-    });
+    }, "ghost");
     // After the other actions, once they are all in.
     queueMicrotask(() => actions.append(del));
   }

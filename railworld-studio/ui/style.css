@@ -176,6 +176,7 @@ button.danger { color: #ff7b7f; }
 button.danger.armed { color: #fff; background: var(--red); box-shadow: inset 0 0 0 1px #ff6a6e, inset 0 -4px 0 var(--red-2); }
 /* Deleting stands apart from the other actions, at the far end. */
 .job-actions .ghost.danger:last-child { margin-left: auto; }
+button.ghost.danger.armed { background: var(--red); }
 form button.primary { width: 100%; padding: 13px; font-size: 15px; }
 
 .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 14px; }
