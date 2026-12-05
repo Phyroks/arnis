@@ -112,7 +112,11 @@ fn answer(mut request: Request, env: &Env, queue: &Queue, token: Option<&str>) {
                 Ok(file) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let disposition = Header::from_bytes("Content-Disposition", format!("attachment; filename=\"{name}\"")).unwrap();
-                    request.respond(with_headers(Response::from_file(file), kind).with_header(disposition))
+                    // The length once more in a header of our own: a proxy that passes the file on in pieces drops
+                    // Content-Length, and the app could show neither a share of it nor the time left.
+                    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    let length = Header::from_bytes("X-Railworld-Size", size.to_string()).unwrap();
+                    request.respond(with_headers(Response::from_file(file), kind).with_header(disposition).with_header(length))
                 }
                 Err(e) => request.respond(with_headers(Response::from_string(json!({"error": e.to_string()}).to_string()).with_status_code(404), "application/json")),
             },

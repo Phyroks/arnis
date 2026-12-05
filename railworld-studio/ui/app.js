@@ -214,10 +214,19 @@ async function showFetches() {
       old.querySelector(".fetch-meta").textContent = fresh.querySelector(".fetch-meta").textContent;
       return old;
     });
-    line.replaceChildren(...rows);
+    // Put in anew only when rows came or went: every putting in starts the bar's stripes over.
+    if (rows.length !== line.children.length || rows.some((r, i) => line.children[i] !== r)) line.replaceChildren(...rows);
   }
 }
 setInterval(() => fetches.size && showFetches(), 500);
+
+// The stripes of a bar whose end is not known yet move with the clock, not with a CSS animation: the card is drawn
+// anew every few seconds, and an animation started over each time it was.
+(function stripes() {
+  const shift = `${Math.round((performance.now() / 25) % 32)}px 0`;
+  for (const fill of document.querySelectorAll(".fetch .bar.unknown .fill")) fill.style.backgroundPosition = shift;
+  requestAnimationFrame(stripes);
+})();
 
 /**
  * One download as a card of its own: its name and state, a bar like the steps' (yellow while it loads, green once

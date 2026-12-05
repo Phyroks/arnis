@@ -229,7 +229,9 @@ async fn download(app: State<'_, App>, target: String, id: String, file: String,
         req = req.set("Authorization", &format!("Bearer {token}"));
     }
     let response = req.call().map_err(failure)?;
-    let expected: Option<u64> = response.header("Content-Length").and_then(|v| v.parse().ok());
+    // A proxy passing the file on in pieces drops Content-Length; railworld names the size in a header of its own too.
+    let expected: Option<u64> =
+        ["Content-Length", "X-Railworld-Size"].iter().find_map(|h| response.header(h).and_then(|v| v.parse().ok()).filter(|n| *n > 0));
     // Into a file beside it first: a download broken off leaves no half file under the name asked for, which a
     // launcher would take for the pack and refuse.
     let part = path.with_extension(format!("{}.part", path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
