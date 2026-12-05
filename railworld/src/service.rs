@@ -11,6 +11,8 @@
 //! POST /jobs/{id}/reroll         gives up that plan and orders the same world with another seed ({"seed": n} or random)
 //! GET  /jobs/{id}/world.zip      the finished world
 //! GET  /jobs/{id}/mods.zip       the mods to play it with
+//! GET  /jobs/{id}/modpack.mrpack mods and world as a Modrinth pack, for a launcher (made on the first call)
+//! GET  /jobs/{id}/server.zip     a ready NeoForge server with mods and world (made on the first call)
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
 //! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
 //!
@@ -161,6 +163,9 @@ fn error(code: u16, message: impl Into<String>) -> Reply {
     Reply::Json(code, json!({"error": message.into()}))
 }
 
+/// Held while a Modrinth pack or a server zip is being made.
+static PACKING: Mutex<()> = Mutex::new(());
+
 /// The largest mod jar taken.
 const MOD_MAX: u64 = 128 << 20;
 
@@ -296,6 +301,30 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
             match *file {
                 "world.zip" => status.world_zip.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
                 "mods.zip" => status.mods.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
+                // Made on the first call and kept: most never need them, and they take a minute.
+                "modpack.mrpack" | "server.zip" => {
+                    if status.state != State::Done || !dir.join("server/world").is_dir() {
+                        return error(404, "the world is not done yet");
+                    }
+                    let out = if *file == "modpack.mrpack" {
+                        dir.join("out").join(format!("{}.mrpack", status.params.name))
+                    } else {
+                        dir.join("out").join(format!("{}-server.zip", status.params.name))
+                    };
+                    // One pack at a time: two calls for the same one wait for the first.
+                    let _packing = PACKING.lock().unwrap();
+                    if !out.exists() {
+                        let made = if *file == "modpack.mrpack" {
+                            crate::pack::modpack(&dir, &status.params, &status.id, &out)
+                        } else {
+                            crate::pack::server_zip(&dir, &status.params, &out)
+                        };
+                        if let Err(e) = made {
+                            return error(500, e);
+                        }
+                    }
+                    Reply::File(out, if *file == "modpack.mrpack" { "application/x-modrinth-modpack+zip" } else { "application/zip" })
+                }
                 "plan.txt" => Reply::File(dir.join("plan.txt"), "text/plain; charset=utf-8"),
                 // railgen's picture of the plan, there from the plan step on.
                 "preview.json" => {

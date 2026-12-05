@@ -321,6 +321,9 @@ function renderJob(job) {
     };
     action("Welt speichern", () => save("world.zip", `${job.params.name}.zip`), "ok");
     action("Mods speichern", () => save("mods.zip", `${job.params.name}-mods.zip`));
+    // Packed on the first request, which takes a minute for a large world.
+    action("Modrinth-Pack", () => save("modpack.mrpack", `${job.params.name}.mrpack`));
+    action("Server-Zip", () => save("server.zip", `${job.params.name}-server.zip`));
   }
   return node;
 }
