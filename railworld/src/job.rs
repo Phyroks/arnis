@@ -24,6 +24,65 @@ pub struct Params {
     pub memory_gb: u32,
 }
 
+impl Params {
+    /// Parameters from a JSON object, what it leaves out at its default; checked against what the steps take.
+    pub fn from_json(v: &serde_json::Value, id: &str) -> Result<Params, String> {
+        let number = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, String> {
+            let n = match v.get(key) {
+                None | Some(serde_json::Value::Null) => default,
+                Some(x) => x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())).ok_or(format!("{key} needs a whole number"))?,
+            };
+            if n < min || n > max {
+                return Err(format!("{key} must be from {min} to {max}"));
+            }
+            Ok(n)
+        };
+        let name = match v.get("name").and_then(|n| n.as_str()).map(str::trim) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => format!("railworld-{id}"),
+        };
+        // The name becomes a folder and a zip's name: nothing that leaves or breaks them.
+        if name.chars().any(|c| !(c.is_alphanumeric() || " -_.".contains(c))) || name.starts_with('.') {
+            return Err("name may only hold letters, digits, spaces, - _ and .".into());
+        }
+        Ok(Params {
+            name,
+            seed: number("seed", random_seed(), i64::MIN, i64::MAX)?,
+            size: number("size", 8192, 512, 16384)? as u32,
+            survey_step: number("survey_step", 16, 4, 32)? as u32,
+            stations: number("stations", 20, 2, 200)? as u32,
+            spacing: number("spacing", 1400, 200, 10000)? as u32,
+            branches: number("branches", 8, 0, 100)? as u32,
+            memory_gb: number("memory_gb", 16, 2, 512)? as u32,
+        })
+    }
+}
+
+/// A seed from the clock: different for every job, as Minecraft's own would be.
+fn random_seed() -> i64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    (nanos as i64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+/// A new job's folder under `root` with its job.json, waiting to run; returns its id.
+pub fn create(root: &Path, params_json: &serde_json::Value) -> Result<(String, PathBuf), String> {
+    // Ids sort by time; two in the same second get a suffix.
+    let jobs = root.join("jobs");
+    std::fs::create_dir_all(&jobs).map_err(|e| format!("{}: {e}", jobs.display()))?;
+    let base = now().to_string();
+    let mut id = base.clone();
+    let mut n = 1;
+    while jobs.join(&id).exists() {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    let params = Params::from_json(params_json, &id)?;
+    let dir = jobs.join(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Status::new(id.clone(), params).save(&dir);
+    Ok((id, dir))
+}
+
 /// Where and with what jobs run.
 pub struct Env {
     pub root: PathBuf,
@@ -65,7 +124,10 @@ pub struct Status {
     pub mods: Option<PathBuf>,
 }
 
-/// The steps in order: (name, what is shown while it runs).
+/// The file in a job's folder that cancels it.
+pub const CANCEL: &str = "cancel";
+
+/// The steps in order.
 pub const STEPS: [&str; 8] = ["server", "survey", "plan", "works", "tracks", "signals", "catenary", "package"];
 
 pub fn now() -> u64 {
@@ -86,7 +148,7 @@ impl Status {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", dir.display()))
     }
 
-    fn save(&self, dir: &Path) {
+    pub fn save(&self, dir: &Path) {
         // Written beside and moved over, so a reader never sees half a file.
         let tmp = dir.join("job.json.tmp");
         if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap()).is_ok() {
@@ -98,6 +160,13 @@ impl Status {
 /// Runs the job in `dir` (made by the caller, with its job.json) to its end; the status is kept up to date there.
 pub fn run(dir: &Path, env: &Env) -> Result<(), String> {
     let mut status = Status::load(dir)?;
+    // Cancelled while it waited its turn.
+    if dir.join(CANCEL).exists() {
+        status.state = State::Failed;
+        status.error = Some("cancelled".into());
+        status.save(dir);
+        return Err("cancelled".into());
+    }
     status.state = State::Running;
     status.save(dir);
     let mut job = Job { dir: dir.to_path_buf(), status, step: 0 };
@@ -176,7 +245,7 @@ impl Job {
         })?;
         // Before the first start, so the world is created with it.
         datapack::write(&server::vanilla_jar(&installed)?, &world.join("datapacks").join(datapack::NAME))?;
-        let mut srv = server::Server::start(&server_dir, &env.java, &ports)?;
+        let mut srv = server::Server::start(&server_dir, &env.java, &ports, self.dir.join(CANCEL))?;
         self.wait(&mut srv, "Done (", 1)?;
         self.end(format!("NeoForge {} on port {}, seed {}", server::NEOFORGE, ports.game, p.seed));
 
@@ -225,8 +294,9 @@ impl Job {
         for entry in std::fs::read_dir(server_dir.join("mods")).map_err(|e| e.to_string())?.flatten() {
             std::fs::copy(entry.path(), out_dir.join("mods").join(entry.file_name())).map_err(|e| e.to_string())?;
         }
+        crate::pack::zip_world(&out_dir.join("mods"), "mods", &out_dir.join("mods.zip"))?;
         self.status.world_zip = Some(zip_path.clone());
-        self.status.mods = Some(out_dir.join("mods"));
+        self.status.mods = Some(out_dir.join("mods.zip"));
         let size = std::fs::metadata(&zip_path).map(|m| m.len() / (1 << 20)).unwrap_or(0);
         self.end(format!("{} ({size} MB) and the mods for Minecraft 1.21.1 with NeoForge {}", zip_path.display(), server::NEOFORGE));
         Ok(())

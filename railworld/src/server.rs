@@ -126,10 +126,12 @@ pub struct Server {
     rcon_port: u16,
     /// How far into the log lines were already read for markers.
     read_to: u64,
+    /// A file whose appearing cancels the job: waiting ends, and dropping the server stops it.
+    cancel: PathBuf,
 }
 
 impl Server {
-    pub fn start(dir: &Path, java: &str, ports: &Ports) -> Result<Server, String> {
+    pub fn start(dir: &Path, java: &str, ports: &Ports, cancel: PathBuf) -> Result<Server, String> {
         let log = dir.join("server.log");
         let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
         let err = out.try_clone().map_err(|e| e.to_string())?;
@@ -148,7 +150,7 @@ impl Server {
             .stderr(err)
             .spawn()
             .map_err(|e| format!("{java}: {e}"))?;
-        Ok(Server { child, log, rcon: None, rcon_port: ports.rcon, read_to: 0 })
+        Ok(Server { child, log, rcon: None, rcon_port: ports.rcon, read_to: 0, cancel })
     }
 
     /// Waits until a log line contains `marker`, giving every new line to `line`; fails on a fatal line, when
@@ -170,6 +172,9 @@ impl Server {
                 if l.contains(marker) {
                     return Ok(l.to_string());
                 }
+            }
+            if self.cancel.exists() {
+                return Err("cancelled".into());
             }
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(format!("the server stopped ({status}) before \"{marker}\""));
