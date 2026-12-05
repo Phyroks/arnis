@@ -13,6 +13,7 @@
 //! GET  /jobs/{id}/world.zip      the finished world
 //! GET  /jobs/{id}/mods.zip       the mods to play it with
 //! GET  /jobs/{id}/modpack.mrpack mods and world as a Modrinth pack, for a launcher (made on the first call)
+//! GET  /jobs/{id}/modpack-mods.mrpack  the same without the world, to join a server that has it
 //! GET  /jobs/{id}/server.zip     a ready NeoForge server with mods and world (made on the first call)
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
 //! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
@@ -215,7 +216,7 @@ fn jar_name(name: &str) -> Option<&str> {
 }
 
 /// The files a temporary link may be made for.
-const LINKABLE: [&str; 4] = ["world.zip", "mods.zip", "modpack.mrpack", "server.zip"];
+const LINKABLE: [&str; 5] = ["world.zip", "mods.zip", "modpack.mrpack", "modpack-mods.mrpack", "server.zip"];
 
 /// The signature of a temporary download link: HMAC-SHA256 under the token over its end, job and file, the first 32
 /// hex digits. Whoever has the link gets that one file until then, and nothing else.
@@ -399,30 +400,31 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue, token: Opti
                 "world.zip" => status.world_zip.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
                 "mods.zip" => status.mods.map_or(error(404, "the world is not done yet"), |p| Reply::File(p, "application/zip")),
                 // Made on the first call and kept: most never need them, and they take a minute.
-                "modpack.mrpack" | "server.zip" => {
+                "modpack.mrpack" | "modpack-mods.mrpack" | "server.zip" => {
                     if status.state != State::Done || !dir.join("server/world").is_dir() {
                         return error(404, "the world is not done yet");
                     }
-                    let out = if *file == "modpack.mrpack" {
-                        dir.join("out").join(format!("{}.mrpack", status.params.name))
-                    } else {
+                    let name = &status.params.name;
+                    let out = match *file {
+                        "modpack.mrpack" => dir.join("out").join(format!("{name}.mrpack")),
+                        // The mods alone, for players joining a server that has the world.
+                        "modpack-mods.mrpack" => dir.join("out").join(format!("{name}-mods.mrpack")),
                         // In a folder by the zip's layout: one made before it had everything at the top is made anew.
-                        dir.join("out").join("server-2").join(format!("{}-server.zip", status.params.name))
+                        _ => dir.join("out").join("server-2").join(format!("{name}-server.zip")),
                     };
                     let _ = std::fs::create_dir_all(out.parent().unwrap());
                     // One pack at a time: two calls for the same one wait for the first.
                     let _packing = PACKING.lock().unwrap();
                     if !out.exists() {
-                        let made = if *file == "modpack.mrpack" {
-                            crate::pack::modpack(&dir, &status.params, &status.id, &out)
-                        } else {
-                            crate::pack::server_zip(&dir, &status.params, &out)
+                        let made = match *file {
+                            "server.zip" => crate::pack::server_zip(&dir, &status.params, &out),
+                            _ => crate::pack::modpack(&dir, &status.params, &status.id, &out, *file == "modpack.mrpack"),
                         };
                         if let Err(e) = made {
                             return error(500, e);
                         }
                     }
-                    Reply::File(out, if *file == "modpack.mrpack" { "application/x-modrinth-modpack+zip" } else { "application/zip" })
+                    Reply::File(out, if *file == "server.zip" { "application/zip" } else { "application/x-modrinth-modpack+zip" })
                 }
                 "plan.txt" => Reply::File(dir.join("plan.txt"), "text/plain; charset=utf-8"),
                 // railgen's picture of the plan, there from the plan step on.

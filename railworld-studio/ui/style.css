@@ -262,7 +262,7 @@ form button.primary { width: 100%; padding: 13px; font-size: 15px; }
 .links-title { font: 400 15px/1.2 var(--font-pixel); }
 .links-head select { width: auto; padding: 4px 8px; font-size: 12px; }
 .links-rows { display: grid; gap: 6px; }
-.link-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.link-row { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .link-label { font: 400 9.5px/1.2 var(--font-label); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .link-row input { font: 400 12px/1.2 ui-monospace, monospace; padding: 6px 8px; }
 .link-row button { padding: 5px 10px; font-size: 12px; }

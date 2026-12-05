@@ -166,7 +166,7 @@ async function openMap(key, id) {
 // ---- jobs ----------------------------------------------------------------------------------------------------
 
 /** What the job cards' downloads are called. */
-const LABELS = { "world.zip": "Welt", "mods.zip": "Mods", "modpack.mrpack": "Modrinth-Pack", "server.zip": "Server-Zip" };
+const LABELS = { "world.zip": "Welt", "mods.zip": "Mods", "modpack.mrpack": "Modrinth-Pack", "modpack-mods.mrpack": "Pack ohne Welt", "server.zip": "Server-Zip" };
 
 /**
  * Downloads started from a card, by target/job/file: what to show under it. Kept here, not in the card, which is
@@ -217,7 +217,7 @@ async function toggleLinks(job, node) {
   const make = async () => {
     rows.replaceChildren();
     const base = baseUrl();
-    for (const file of ["server.zip", "world.zip", "modpack.mrpack", "mods.zip"]) {
+    for (const file of ["server.zip", "world.zip", "modpack.mrpack", "modpack-mods.mrpack", "mods.zip"]) {
       const row = document.createElement("div");
       row.className = "link-row";
       const label = document.createElement("span");
@@ -602,6 +602,8 @@ function renderJob(job) {
     action("Mods speichern", () => save("mods.zip", `${job.params.name}-mods.zip`));
     // Packed on the first request, which takes a minute for a large world.
     action("Modrinth-Pack", () => save("modpack.mrpack", `${job.params.name}.mrpack`));
+    // The mods alone as a pack, for players joining a server that has the world: a few MB instead of GB.
+    action("Pack ohne Welt", () => save("modpack-mods.mrpack", `${job.params.name}-mods.mrpack`));
     action("Server-Zip", () => save("server.zip", `${job.params.name}-server.zip`));
     action("Download-Links", () => toggleLinks(job, node), "ghost");
   }

@@ -112,8 +112,9 @@ fn on_modrinth(sha1s: &[String]) -> std::collections::HashMap<String, String> {
 }
 
 /// A Modrinth pack (.mrpack) of the job's mods and world: Minecraft 1.21.1 with NeoForge, the mods Modrinth has by
-/// their download, the others and the world (under saves/) in the pack's overrides.
-pub fn modpack(job: &Path, params: &Params, id: &str, out: &Path) -> Result<(), String> {
+/// their download, the others and the world (under saves/) in the pack's overrides; without `world` the mods alone,
+/// for players joining a server that has it.
+pub fn modpack(job: &Path, params: &Params, id: &str, out: &Path, world: bool) -> Result<(), String> {
     let server = job.join("server");
     let jars = jars(&server.join("mods"))?;
     let mut sums: Vec<(PathBuf, Vec<u8>, String, String)> = Vec::new();
@@ -144,13 +145,19 @@ pub fn modpack(job: &Path, params: &Params, id: &str, out: &Path) -> Result<(), 
             "formatVersion": 1,
             "game": "minecraft",
             "versionId": id,
-            "name": params.name,
-            "summary": format!("Railworld: {} Bahnhöfe, Seed {}. Die Welt liegt unter saves/{}.", params.stations, params.seed, params.name),
+            "name": if world { params.name.clone() } else { format!("{} (Mods)", params.name) },
+            "summary": if world {
+                format!("Railworld: {} Bahnhöfe, Seed {}. Die Welt liegt unter saves/{}.", params.stations, params.seed, params.name)
+            } else {
+                format!("Railworld: die Mods für „{}“, ohne die Welt, zum Spielen auf einem Server mit ihr.", params.name)
+            },
             "files": files,
             "dependencies": {"minecraft": "1.21.1", "neoforge": crate::server::NEOFORGE},
         });
         zip.bytes("modrinth.index.json", serde_json::to_string_pretty(&index).unwrap().as_bytes(), false)?;
-        zip.dir(&server.join("world"), &format!("overrides/saves/{}/", params.name))?;
+        if world {
+            zip.dir(&server.join("world"), &format!("overrides/saves/{}/", params.name))?;
+        }
         zip.finish()
     })
 }
