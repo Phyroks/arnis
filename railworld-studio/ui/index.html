@@ -7,10 +7,21 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
+  <header class="card">
     <div class="brand">
-      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 26 L14 6 M26 26 L18 6 M8 21h16 M10 16h12 M12 11h8" /></svg>
-      <span>Railworld Studio</span>
+      <!-- A piece of track in pixels: red sleepers under two rails. -->
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="0" y="1" width="16" height="2" fill="#b3161b"/><rect x="0" y="6" width="16" height="2" fill="#b3161b"/>
+        <rect x="0" y="11" width="16" height="2" fill="#b3161b"/>
+        <rect x="0" y="3" width="16" height="1" fill="#5c0b0e"/><rect x="0" y="8" width="16" height="1" fill="#5c0b0e"/>
+        <rect x="0" y="13" width="16" height="1" fill="#5c0b0e"/>
+        <rect x="3" y="0" width="2" height="16" fill="#d8d8de"/><rect x="11" y="0" width="2" height="16" fill="#d8d8de"/>
+        <rect x="4" y="0" width="1" height="16" fill="#8a8a94"/><rect x="12" y="0" width="1" height="16" fill="#8a8a94"/>
+      </svg>
+      <div>
+        <div class="name">Railworld Studio</div>
+        <div class="tag">Bahnnetz · Minecraft 1.21.1</div>
+      </div>
     </div>
     <div class="target">
       <label for="target">Rechner</label>
@@ -22,7 +33,8 @@
   </header>
 
   <main>
-    <section class="panel order">
+    <section class="panel card order">
+      <p class="kicker">Bestellen</p>
       <h2>Neue Welt</h2>
       <form id="order">
         <label>Name
@@ -62,15 +74,19 @@
             <input name="memory_gb" type="number" min="2" max="512" value="16">
           </label>
         </details>
+        <div class="dust" aria-hidden="true"></div>
         <p id="estimate" class="hint"></p>
         <button type="submit" class="primary">Welt generieren</button>
         <p id="order-error" class="error" hidden></p>
       </form>
     </section>
 
-    <section class="panel jobs">
+    <section class="panel card jobs">
       <div class="jobs-head">
-        <h2>Aufträge</h2>
+        <div>
+          <p class="kicker">Warteschlange</p>
+          <h2>Aufträge</h2>
+        </div>
         <span id="jobs-note" class="hint"></span>
       </div>
       <ul id="jobs"></ul>
@@ -80,6 +96,7 @@
 
   <dialog id="settings">
     <form method="dialog" id="settings-form">
+      <p class="kicker">Railworld Studio</p>
       <h2>Einstellungen</h2>
       <fieldset>
         <legend>Dieser Rechner</legend>
@@ -117,7 +134,7 @@
   </dialog>
 
   <template id="job-template">
-    <li class="job">
+    <li class="job card">
       <div class="job-head">
         <div>
           <h3 class="job-name"></h3>

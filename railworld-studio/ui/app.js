@@ -165,8 +165,9 @@ function renderJob(job) {
   node.querySelector(".job-name").textContent = job.params.name;
   node.querySelector(".job-params").textContent = describe(job.params);
   const badge = node.querySelector(".badge");
-  badge.textContent = STATES[job.state] || job.state;
-  badge.classList.add(job.state);
+  const cancelled = job.state === "failed" && job.error === "cancelled";
+  badge.textContent = cancelled ? "abgebrochen" : STATES[job.state] || job.state;
+  badge.classList.add(cancelled ? "cancelled" : job.state);
 
   const now = Math.floor(Date.now() / 1000);
   const steps = node.querySelector(".steps");
@@ -196,7 +197,7 @@ function renderJob(job) {
     detail = `In ${duration(finished - started)} gebaut · ${summary(job)}`;
   }
   node.querySelector(".job-detail").textContent = detail;
-  node.querySelector(".job-error").textContent = job.state === "failed" ? german(job.error || "") : "";
+  node.querySelector(".job-error").textContent = job.state === "failed" && !cancelled ? german(job.error || "") : "";
 
   const actions = node.querySelector(".job-actions");
   const action = (label, fn, cls) => {
