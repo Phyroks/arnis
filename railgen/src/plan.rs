@@ -527,6 +527,9 @@ fn fast_line(
         };
         for kind in kinds {
             let half = kind.half();
+            // A station looks along all the rest of the line, the straights nearest where it is due first: it needs
+            // a long one on level ground, which a short line may have in only a few places.
+            let reach = if kind == StopKind::Station { f64::INFINITY } else { reach };
             let mut near: Vec<&(usize, usize)> = straights
                 .iter()
                 .filter(|(a, b)| *a >= after && ((along[*a] + along[*b]) / 2.0 - target).abs() <= reach)
