@@ -6,6 +6,7 @@
 //! GET  /jobs                     all jobs, newest first
 //! POST /jobs                     a new job from parameters (JSON); answers its status
 //! GET  /jobs/{id}                a job's status
+//! DELETE /jobs/{id}              deletes a job that is not running, with all it made
 //! POST /jobs/{id}/cancel         stops a job, waiting, running or waiting for approval
 //! POST /jobs/{id}/approve        builds a job whose plan waited for approval (it was ordered with review)
 //! POST /jobs/{id}/reroll         gives up that plan and orders the same world with another seed ({"seed": n} or random)
@@ -257,6 +258,21 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue) -> Reply {
                 return error(500, e);
             }
             Reply::Json(200, serde_json::to_value(Status::load(&dir).unwrap()).unwrap())
+        }
+        // Away with a job and all it made: its world, zips and packs. One running is to be cancelled first.
+        (Method::Delete, ["jobs", id]) if valid(id) => {
+            let dir = jobs.join(id);
+            let status = Status::load(&dir).unwrap();
+            if status.state == State::Running {
+                return error(409, "the job is running: cancel it first");
+            }
+            queue.waiting.lock().unwrap().retain(|w| w != id);
+            // A pack being made for it finishes first.
+            let _packing = PACKING.lock().unwrap();
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => Reply::Json(200, json!({"deleted": id})),
+                Err(e) => error(500, e.to_string()),
+            }
         }
         // The plan is fine: build it.
         (Method::Post, ["jobs", id, "approve"]) if valid(id) => match job::approve(&jobs.join(id)) {

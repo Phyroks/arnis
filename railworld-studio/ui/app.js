@@ -313,6 +313,37 @@ function renderJob(job) {
       await refresh();
     });
   }
+  // Deleting takes the world and all it made off the disk: the button asks once more before it does.
+  if (job.state !== "running") {
+    const del = document.createElement("button");
+    del.className = "ghost danger";
+    del.textContent = "Löschen";
+    let armed = null;
+    del.addEventListener("click", async () => {
+      if (!armed) {
+        del.textContent = "Wirklich löschen?";
+        del.classList.add("armed");
+        armed = setTimeout(() => {
+          armed = null;
+          del.textContent = "Löschen";
+          del.classList.remove("armed");
+        }, 4000);
+        return;
+      }
+      clearTimeout(armed);
+      del.disabled = true;
+      try {
+        await invoke("api", { target, method: "DELETE", path: `/jobs/${job.id}`, body: null });
+        maps.delete(key);
+        node.remove();
+      } catch (e) {
+        node.querySelector(".job-error").textContent = String(e);
+      }
+      await refresh();
+    });
+    // After the other actions, once they are all in.
+    queueMicrotask(() => actions.append(del));
+  }
   // The map above the question about it.
   if (maps.has(key)) node.insertBefore(maps.get(key).wrap, node.querySelector(".review-bar"));
   if (job.state === "done") {
