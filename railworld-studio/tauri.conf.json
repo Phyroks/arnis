@@ -32,6 +32,7 @@
     "copyright": "coreworks",
     "publisher": "coreworks",
     "externalBin": ["binaries/railworld", "binaries/railgen"],
+    "resources": { "mods/": "mods/" },
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

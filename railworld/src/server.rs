@@ -12,6 +12,8 @@ pub const NEOFORGE: &str = "21.1.219";
 const TICK_BUDGET_MS: u32 = 200;
 const RCON_PASSWORD: &str = "railworld";
 /// Lines in the log that mean the server will not get any further.
+/// Log lines a failed job reports of its server.
+const LAST_LINES: usize = 12;
 const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Caught exception in thread \"Server thread\"", "Crash report saved"];
 
 /// The NeoForge server installed in `cache`, installed there first if it is not yet.
@@ -152,6 +154,8 @@ pub struct Server {
     read_to: u64,
     /// A file whose appearing cancels the job: waiting ends, and dropping the server stops it.
     cancel: PathBuf,
+    /// When it started: crash reports from before are not its own.
+    started: std::time::SystemTime,
 }
 
 impl Server {
@@ -177,7 +181,7 @@ impl Server {
             .stderr(err)
             .spawn()
             .map_err(|e| format!("{java}: {e}"))?;
-        Ok(Server { child, log, rcon: None, rcon_port: ports.rcon, read_to: 0, cancel })
+        Ok(Server { child, log, rcon: None, rcon_port: ports.rcon, read_to: 0, cancel, started: std::time::SystemTime::now() })
     }
 
     /// Waits until a log line contains `marker`, giving every new line to `line`; fails on a fatal line, when
@@ -194,7 +198,8 @@ impl Server {
                 let l = l.trim_end();
                 line(l);
                 if FATAL.iter().any(|f| l.contains(f)) {
-                    return Err(format!("the server failed: {}", l.trim()));
+                    let fatal = l.trim().to_string();
+                    return Err(format!("the server failed: {fatal}{}", self.why()));
                 }
                 if l.contains(marker) {
                     return Ok(l.to_string());
@@ -204,13 +209,52 @@ impl Server {
                 return Err("cancelled".into());
             }
             if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!("the server stopped ({status}) before \"{marker}\""));
+                return Err(format!("the server stopped ({status}) before \"{marker}\"{}", self.why()));
             }
             if start.elapsed() > timeout {
                 return Err(format!("no \"{marker}\" from the server within {} minutes", timeout.as_secs() / 60));
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+    }
+
+    /// What the log tells of why the server ended: its crash report's description, if it wrote one, and its last
+    /// error lines (or, without any, its last lines). A server stopping with code 0 said nothing else of it.
+    fn why(&self) -> String {
+        let mut out = String::new();
+        let dir = self.log.parent().unwrap_or(Path::new("."));
+        let newest = std::fs::read_dir(dir.join("crash-reports"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter(|(at, _)| *at >= self.started)
+            .max();
+        if let Some((_, path)) = newest {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut lines = text.lines();
+            let description = lines.find(|l| l.starts_with("Description:")).unwrap_or("").trim();
+            // The exception follows the description after an empty line.
+            let cause = lines.find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            out += &format!("\ncrash report {name}: {description} {cause}");
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(&self.log).unwrap_or_default()).to_string();
+        let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+        let error = |l: &&str| l.contains("/ERROR]") || l.contains("/FATAL]") || l.contains("Exception") || l.starts_with("Caused by");
+        let mut picked: Vec<&str> = lines.iter().copied().filter(|l| error(l)).collect();
+        if picked.is_empty() {
+            picked = lines;
+        }
+        let from = picked.len().saturating_sub(LAST_LINES);
+        if !picked.is_empty() {
+            out += "\nlast lines of the server log:";
+            for l in &picked[from..] {
+                let l: String = l.chars().take(400).collect();
+                out += &format!("\n  {l}");
+            }
+        }
+        out
     }
 
     pub fn command(&mut self, command: &str) -> Result<String, String> {
@@ -293,5 +337,38 @@ impl Rcon {
         self.stream.read_exact(&mut data).map_err(|e| format!("RCON: {e}"))?;
         let got = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         Ok((got, String::from_utf8_lossy(&data[8..data.len() - 2]).to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that ends with code 0 before its marker: the error tells its crash report and its last error lines.
+    #[test]
+    fn a_server_stopping_tells_why() {
+        let dir = std::env::temp_dir().join(format!("railworld-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        let log = dir.join("server.log");
+        std::fs::write(
+            &log,
+            "[12:00:00] [main/INFO] [fml/]: Loading mods\n\
+             [12:00:01] [main/ERROR] [fml/]: Mod copycats failed to load\n\
+             java.lang.NullPointerException: values is null\n\
+             [12:00:02] [main/INFO] [minecraft/]: Stopping server\n",
+        )
+        .unwrap();
+        let child = Command::new(if cfg!(windows) { "cmd" } else { "true" }).args(if cfg!(windows) { &["/C", "exit 0"][..] } else { &[][..] }).spawn().unwrap();
+        let started = std::time::SystemTime::now() - Duration::from_secs(5);
+        std::fs::write(dir.join("crash-reports").join("crash-1-fml.txt"), "---- Minecraft Crash Report ----\nDescription: Mod loading failures have occurred\n\njava.lang.ExceptionInInitializerError\n").unwrap();
+        let mut srv = Server { child, log, rcon: None, rcon_port: 0, read_to: 0, cancel: dir.join("cancel"), started };
+        std::thread::sleep(Duration::from_millis(300));
+        let err = srv.wait_for("Done (", Duration::from_secs(10), &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("the server stopped (exit"), "{err}");
+        assert!(err.contains("crash-1-fml.txt: Description: Mod loading failures have occurred java.lang.ExceptionInInitializerError"), "{err}");
+        assert!(err.contains("Mod copycats failed to load") && err.contains("NullPointerException"), "{err}");
+        assert!(!err.contains("Loading mods"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

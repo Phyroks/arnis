@@ -427,6 +427,62 @@ async fn pick(folder: bool) -> Option<String> {
     picked.map(|p| p.to_string_lossy().into())
 }
 
+/// What the app last put into the mods folder: each jar's name and hash, kept in the folder beside them.
+const BUNDLED_RECORD: &str = ".bundled.json";
+
+/// Puts the mods the app brings along into the mods folder, so it builds without any of its own. A jar the user
+/// put there under the same name, or changed, stays; one they took out stays out. A jar the app put there and
+/// nobody touched gives way to the app's newer one, and goes when the app no longer brings it.
+fn seed_mods(bundled: &std::path::Path, folder: &std::path::Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(bundled) else { return Ok(()) };
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let record_path = folder.join(BUNDLED_RECORD);
+    let mut record: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(&record_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let hash = |path: &std::path::Path| std::fs::read(path).ok().map(|b| fnv1a(&b));
+    let mut brought = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".jar") {
+            continue;
+        }
+        brought.insert(name.clone());
+        let Some(new) = hash(&entry.path()) else { continue };
+        let target = folder.join(&name);
+        let put = match (hash(&target), record.get(&name)) {
+            // New to this folder.
+            (None, None) => true,
+            // Taken out by the user.
+            (None, Some(_)) => false,
+            // The app's own, untouched: replaced by the newer one.
+            (Some(there), Some(last)) => there == *last && there != new,
+            // The user's own jar of that name.
+            (Some(there), None) => {
+                if there == new {
+                    record.insert(name.clone(), new.clone());
+                }
+                false
+            }
+        };
+        if put {
+            std::fs::copy(entry.path(), &target).map_err(|e| format!("{}: {e}", target.display()))?;
+            record.insert(name, new);
+        }
+    }
+    // Jars the app no longer brings: its own untouched ones go (a newer version came under another name).
+    record.retain(|name, last| {
+        if brought.contains(name) {
+            return true;
+        }
+        let target = folder.join(name);
+        if hash(&target).as_ref() == Some(last) {
+            let _ = std::fs::remove_file(&target);
+        }
+        false
+    });
+    std::fs::write(&record_path, serde_json::to_string_pretty(&record).unwrap()).map_err(|e| e.to_string())
+}
+
 /// The app was first published as eu.nevercold.railworld-studio: its folder (settings, mods, worlds) moves to the
 /// one of its present name once, and the settings' paths into it move along.
 fn move_from_old_name(dir: &std::path::Path) {
@@ -449,7 +505,19 @@ fn main() {
             let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
             move_from_old_name(&dir);
             let config_path = dir.join("config.json");
-            let config = std::fs::read_to_string(&config_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let mut config: Config =
+                std::fs::read_to_string(&config_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            // Without a mods folder of the user's choosing, the app's own in its settings folder.
+            if config.local.mods.is_empty() {
+                config.local.mods = dir.join("mods").to_string_lossy().into();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap());
+            }
+            if let Ok(resources) = app.path().resource_dir() {
+                if let Err(e) = seed_mods(&resources.join("mods"), std::path::Path::new(&config.local.mods)) {
+                    eprintln!("the mods the app brings could not be put into the mods folder: {e}");
+                }
+            }
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
@@ -464,4 +532,44 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app's mods come into the folder; the user's own stay, and the ones they took out stay out.
+    #[test]
+    fn bundled_mods_give_way_to_the_users() {
+        let root = std::env::temp_dir().join(format!("studio-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (app, folder) = (root.join("app"), root.join("mods"));
+        std::fs::create_dir_all(&app).unwrap();
+        let put = |dir: &std::path::Path, name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+        put(&app, "a.jar", "a1");
+        put(&app, "b.jar", "b1");
+        put(&app, "c.jar", "c1");
+        seed_mods(&app, &folder).unwrap();
+        assert_eq!((read("a.jar"), read("b.jar")), (Some("a1".into()), Some("b1".into())));
+
+        // The user overrides a, takes b out; the app brings newer a, b and c, and c no more but d.
+        put(&folder, "a.jar", "mine");
+        std::fs::remove_file(folder.join("b.jar")).unwrap();
+        put(&app, "a.jar", "a2");
+        put(&app, "b.jar", "b2");
+        std::fs::remove_file(app.join("c.jar")).unwrap();
+        put(&app, "d.jar", "d1");
+        seed_mods(&app, &folder).unwrap();
+        assert_eq!(read("a.jar"), Some("mine".into()));
+        assert_eq!(read("b.jar"), None);
+        assert_eq!(read("c.jar"), None);
+        assert_eq!(read("d.jar"), Some("d1".into()));
+
+        // Untouched ones follow the app.
+        put(&app, "d.jar", "d2");
+        seed_mods(&app, &folder).unwrap();
+        assert_eq!(read("d.jar"), Some("d2".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

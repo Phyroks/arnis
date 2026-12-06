@@ -419,14 +419,19 @@ const ERRORS = [
   [/found only (\d+) place\(s\) level and dry enough/, "Nur $1 Plätze eben und trocken genug für einen Bahnhof: größere Karte oder kleinerer Abstand."],
   [/no mods in|mods folder/, "Auf dem Rechner fehlen die Mods: in den Einstellungen den Mods-Ordner angeben."],
   [/no way through the terrain/, "Zwischen zwei Bahnhöfen fand sich keine Trasse durch das Gelände: anderer Seed oder größere Karte."],
+  [/^the server stopped \(exit (?:status|code): (-?\d+)\) before "(.*)"$/, "Der Minecraft-Server hat sich mit Code $1 beendet, bevor „$2“ kam."],
+  [/^the server failed: (.*)$/, "Der Minecraft-Server ist abgestürzt: $1"],
 ];
 
-function german(message) {
+// The first line is the message; what follows (the server's crash report and last log lines) stays as it is.
+function german(full) {
+  const [message, ...rest] = full.split("\n");
+  const tail = rest.length ? "\n" + rest.join("\n") : "";
   for (const [pattern, text] of ERRORS) {
     const m = message.match(pattern);
-    if (m) return text.replace(/\$(\d)/g, (_, i) => m[i]);
+    if (m) return text.replace(/\$(\d)/g, (_, i) => m[i]) + tail;
   }
-  return message;
+  return full;
 }
 
 /// The built network in a line, from what the steps reported.
