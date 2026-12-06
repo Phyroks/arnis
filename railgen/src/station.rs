@@ -613,6 +613,10 @@ pub fn terminus(net: &mut Net, w: &mut Works, at: V2, a: V2, h: i32, name: &str,
     if first_ref == 1 {
         net.station(at.add(a.scale(stop + platform / 2.0)), name);
     }
+    // A spawn on the head platform across the buffers, which has no roof over it: standing on its top, a block
+    // over the rails.
+    let head = f.at(-4.0, 0.0);
+    net.spawns.push(([block(head[0]), h + 2, block(head[2])], name.to_string()));
     let wide = (-OUTER - APRON, TERMINUS_WIDTH - OUTER - APRON);
     let level = (wide.0 + beside.min(0.0), wide.1 + beside.max(0.0));
 

@@ -505,6 +505,11 @@ impl Job {
                 std::thread::sleep(Duration::from_secs(30));
             }
         }
+        // Players come into the world on the head platform of the Hbf railgen chose, not scattered around it.
+        if let Some(spawn) = spawn(world) {
+            srv.command(&format!("setworldspawn {} {} {}", spawn.0, spawn.1, spawn.2))?;
+            srv.command("gamerule spawnRadius 0")?;
+        }
         Ok(srv)
     }
 
@@ -527,6 +532,14 @@ impl Job {
         self.end(format!("{} ({size} MB) and the mods for Minecraft 1.21.1 with NeoForge {}", zip_path.display(), server::NEOFORGE));
         Ok(())
     }
+}
+
+/// The spawn railgen wrote into the world's `create_rails.json`: x, y, z.
+fn spawn(world: &Path) -> Option<(i64, i64, i64)> {
+    let text = std::fs::read_to_string(world.join("create_rails.json")).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let s = root.get("spawn")?;
+    Some((s["x"].as_i64()?, s["y"].as_i64()?, s["z"].as_i64()?))
 }
 
 /// How far a run took a job.

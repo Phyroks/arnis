@@ -97,6 +97,8 @@ pub struct Net {
     pub chainage: std::collections::HashMap<String, f64>,
     /// Things a network has once: its neutral section, its slow zone.
     pub once: std::collections::HashSet<&'static str>,
+    /// Where players could first come into the world: the head platform of each Hbf, with its name.
+    pub spawns: Vec<([i32; 3], String)>,
 }
 
 impl Net {
@@ -397,6 +399,13 @@ impl Net {
             "features": features,
             "stations": stations,
         });
+        let mut root = root;
+        // The world's spawn: the Hbf nearest the middle of the network.
+        let middle = [(lo[0] + hi[0]) as f64 / 2.0, (lo[1] + hi[1]) as f64 / 2.0];
+        let off = |p: &[i32; 3]| (p[0] as f64 - middle[0]).hypot(p[2] as f64 - middle[1]);
+        if let Some((p, name)) = self.spawns.iter().min_by(|a, b| off(&a.0).total_cmp(&off(&b.0))) {
+            root["spawn"] = json!({"x": p[0], "y": p[1], "z": p[2], "name": name});
+        }
         let file = std::io::BufWriter::new(std::fs::File::create(dir.join(FILE_NAME))?);
         serde_json::to_writer(file, &root).map_err(std::io::Error::other)
     }
