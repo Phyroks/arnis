@@ -51,9 +51,19 @@ jobs:
           rustup target add ${{ matrix.target }}
           sh railworld-studio/prepare-binaries.sh ${{ matrix.target }}
 
+      # Every build a version above the last, so the app's updater sees it as newer: 0.1.<run number>.
+      - name: Version
+        shell: bash
+        working-directory: railworld-studio
+        run: node -e "const f='tauri.conf.json',c=JSON.parse(require('fs').readFileSync(f));c.version='0.1.${{ github.run_number }}';require('fs').writeFileSync(f,JSON.stringify(c,null,2))"
+
+      # Signed with the updater's key: the app installs only updates signed with it.
       - name: Installers
         shell: bash
         working-directory: railworld-studio
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: cargo tauri build --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
@@ -61,10 +71,14 @@ jobs:
           name: railworld-studio-${{ matrix.target }}
           path: |
             railworld-studio/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            railworld-studio/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            railworld-studio/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
             railworld-studio/target/${{ matrix.target }}/release/bundle/msi/*.msi
             railworld-studio/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            railworld-studio/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
             railworld-studio/target/${{ matrix.target }}/release/bundle/deb/*.deb
             railworld-studio/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            railworld-studio/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig
 
   release:
     needs: bundle
@@ -84,6 +98,18 @@ jobs:
           find installers -type f -print0 | while IFS= read -r -d '' f; do
             cp "$f" "upload/$(basename "$f" | tr ' ' '-')"
           done
+          # What the app's updater reads: for each system the update's file and its signature.
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/railworld-studio-latest"
+          entry() {
+            sig=$(ls upload/*"$2".sig 2>/dev/null | head -1)
+            [ -n "$sig" ] || return 0
+            file=$(basename "${sig%.sig}")
+            printf '"%s": {"signature": %s, "url": "%s/%s"}' "$1" "$(jq -Rs 'rtrimstr("\n")' < "$sig")" "$base" "$file"
+          }
+          platforms=$(for p in "darwin-aarch64 .app.tar.gz" "windows-x86_64 -setup.exe" "linux-x86_64 .AppImage"; do
+            set -- $p; entry "$1" "$2"; echo; done | sed '/^$/d' | paste -sd, -)
+          echo "{\"version\": \"0.1.$GITHUB_RUN_NUMBER\", \"notes\": \"Built from $GITHUB_SHA\", \"pub_date\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"platforms\": {$platforms}}" | jq . > upload/latest.json
+          cat upload/latest.json
           ls -la upload
           gh release delete railworld-studio-latest --cleanup-tag --yes || true
           gh release create railworld-studio-latest --prerelease --target "$GITHUB_SHA" \

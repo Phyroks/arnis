@@ -893,6 +893,18 @@ function checkServerVersion(health) {
 
 /** Asks GitHub for the newest release of the app; a newer one gets a notice with its download. */
 async function checkAppVersion() {
+  // A signed update for this system: installed from within the app.
+  const version = await invoke("update_check").catch(() => null);
+  if (version) {
+    appNotice = {
+      title: `Railworld Studio ${version} ist da`,
+      text: "Die App lädt die neue Version von GitHub, installiert sie und startet neu. Aufträge auf Servern laufen weiter; ein Auftrag auf diesem Rechner wird abgebrochen.",
+      commands: [],
+      button: { label: "Aktualisieren", run: installUpdate },
+    };
+    renderNotices();
+    return;
+  }
   const release = await invoke("latest_release").catch(() => null);
   if (!release || !about) return;
   const released = Math.floor(new Date(release.date).getTime() / 1000);
@@ -903,6 +915,19 @@ async function checkAppVersion() {
       commands: [],
       button: { label: "Herunterladen", url: release.url },
     };
+    renderNotices();
+  }
+}
+
+async function installUpdate(button) {
+  button.disabled = true;
+  button.textContent = "Wird geladen …";
+  try {
+    await invoke("update_install");
+  } catch (e) {
+    button.disabled = false;
+    button.textContent = "Aktualisieren";
+    appNotice.text = `Das Update ging nicht: ${e}`;
     renderNotices();
   }
 }
@@ -921,7 +946,7 @@ function renderNotices() {
       const b = document.createElement("button");
       b.className = "ok";
       b.textContent = n.button.label;
-      b.addEventListener("click", () => invoke("open_url", { url: n.button.url }));
+      b.addEventListener("click", () => (n.button.run ? n.button.run(b) : invoke("open_url", { url: n.button.url })));
       head.append(b);
     }
     const text = document.createElement("p");
@@ -954,6 +979,8 @@ async function init() {
   config = await invoke("config_get");
   about = await invoke("about").catch(() => null);
   checkAppVersion();
+  // An app left open for days learns of new versions too.
+  setInterval(checkAppVersion, 6 * 3600 * 1000);
   fillTargets();
   updateRanges();
   $("#order").addEventListener("input", updateRanges);

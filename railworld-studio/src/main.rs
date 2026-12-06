@@ -400,6 +400,34 @@ async fn latest_release() -> Option<Value> {
     Some(serde_json::json!({"commit": sha, "date": date, "url": release["html_url"]}))
 }
 
+/// The newest release's version, if it is newer than this app and has a signed update for this system.
+#[tauri::command]
+async fn update_check(handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = handle.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    Ok(update.map(|u| u.version))
+}
+
+/// Loads the newest release from GitHub, checks its signature, installs it over this app and starts it again. The
+/// service on this machine ends first: a job it runs is cancelled and can be ordered again.
+#[tauri::command]
+async fn update_install(handle: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = handle
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Auf GitHub liegt keine neuere Version für dieses System.")?;
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| format!("Download: {e}"))?;
+    if let Some(child) = handle.state::<App>().local.lock().unwrap().take() {
+        stop(child);
+    }
+    update.install(bytes).map_err(|e| format!("Installation: {e}"))?;
+    handle.restart();
+}
+
 /// Opens a web page in the browser.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
@@ -521,7 +549,11 @@ fn main() {
             app.manage(App { config_path, config: Mutex::new(config), local: Mutex::new(None) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![config_get, config_set, local_start, local_stop, api, download, downloads, cancel_download, pick, sync_mods, probe, about, latest_release, open_url])
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            config_get, config_set, local_start, local_stop, api, download, downloads, cancel_download, pick, sync_mods, probe, about,
+            latest_release, update_check, update_install, open_url
+        ])
         .build(tauri::generate_context!())
         .expect("Railworld Studio could not start")
         .run(|handle, event| {
