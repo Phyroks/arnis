@@ -111,6 +111,33 @@ fn on_modrinth(sha1s: &[String]) -> std::collections::HashMap<String, String> {
     found
 }
 
+/// Which of these jars (by SHA-1) Modrinth knows as client mods that do not run on a server, such as a renderer or
+/// shaders: a dedicated server stops on their first look at the graphics library. Nothing without Modrinth.
+pub fn client_only(sha1s: &[String]) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    let get = |request: ureq::Request| request.set("User-Agent", "railworld (github.com/Phyroks/railworld)").timeout(std::time::Duration::from_secs(30));
+    let Ok(response) = get(ureq::post("https://api.modrinth.com/v2/version_files")).send_json(json!({"hashes": sha1s, "algorithm": "sha1"})) else {
+        return found;
+    };
+    let Ok(versions) = response.into_json::<serde_json::Value>() else { return found };
+    let project_of: Vec<(String, String)> = sha1s
+        .iter()
+        .filter_map(|sha1| Some((sha1.clone(), versions.get(sha1)?["project_id"].as_str()?.to_string())))
+        .collect();
+    if project_of.is_empty() {
+        return found;
+    }
+    let ids = serde_json::to_string(&project_of.iter().map(|p| &p.1).collect::<Vec<_>>()).unwrap();
+    let Ok(response) = get(ureq::get("https://api.modrinth.com/v2/projects")).query("ids", &ids).call() else { return found };
+    let Ok(projects) = response.into_json::<Vec<serde_json::Value>>() else { return found };
+    for (sha1, project) in project_of {
+        if projects.iter().any(|p| p["id"] == project.as_str() && p["server_side"] == "unsupported") {
+            found.insert(sha1);
+        }
+    }
+    found
+}
+
 /// A Modrinth pack (.mrpack) of the job's mods and world: Minecraft 1.21.1 with NeoForge, the mods Modrinth has by
 /// their download, the others and the world (under saves/) in the pack's overrides; without `world` the mods alone,
 /// for players joining a server that has it.

@@ -13,7 +13,11 @@ const TICK_BUDGET_MS: u32 = 200;
 const RCON_PASSWORD: &str = "railworld";
 /// Lines in the log that mean the server will not get any further.
 /// Log lines a failed job reports of its server.
-const LAST_LINES: usize = 12;
+const LAST_LINES: usize = 16;
+/// Stack lines reported under each error line: enough to see which mod it came from.
+const STACK_LINES: usize = 5;
+/// In a job's server folder: the client mods of the mods folder that the server was not given.
+const LEFT_OUT: &str = "client-mods-left-out.txt";
 const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Caught exception in thread \"Server thread\"", "Crash report saved"];
 
 /// The NeoForge server installed in `cache`, installed there first if it is not yet.
@@ -84,16 +88,29 @@ pub fn prepare(setup: &Setup) -> Result<Ports, String> {
             std::fs::copy(setup.installed.join(file), dir.join(file)).map_err(|e| e.to_string())?;
         }
     }
-    let mut jars = 0;
+    let mut jars: Vec<(PathBuf, String)> = Vec::new();
     for entry in std::fs::read_dir(setup.mods).map_err(|e| format!("mods folder {}: {e}", setup.mods.display()))?.flatten() {
         if entry.path().extension().is_some_and(|e| e == "jar") {
-            std::fs::copy(entry.path(), dir.join("mods").join(entry.file_name())).map_err(|e| e.to_string())?;
-            jars += 1;
+            let bytes = std::fs::read(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            jars.push((entry.path(), format!("{:x}", <sha1::Sha1 as sha1::Digest>::digest(&bytes))));
         }
     }
-    if jars == 0 {
+    if jars.is_empty() {
         return Err(format!("no mods in {}", setup.mods.display()));
     }
+    // A mods folder shared with the game may hold client mods: the server would stop on them.
+    let client = crate::pack::client_only(&jars.iter().map(|j| j.1.clone()).collect::<Vec<_>>());
+    let mut left_out = Vec::new();
+    for (path, sha1) in &jars {
+        let name = path.file_name().unwrap();
+        if client.contains(sha1) {
+            left_out.push(name.to_string_lossy().to_string());
+            let _ = std::fs::remove_file(dir.join("mods").join(name));
+            continue;
+        }
+        std::fs::copy(path, dir.join("mods").join(name)).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::write(dir.join(LEFT_OUT), left_out.join("\n"));
     let ports = Ports { game: free_port()?, rcon: free_port()? };
     let properties = format!(
         "level-seed={}\nlevel-type=minecraft\\:large_biomes\nlevel-name=world\nserver-port={}\nenable-rcon=true\nrcon.port={}\n\
@@ -241,10 +258,28 @@ impl Server {
         }
         let text = String::from_utf8_lossy(&std::fs::read(&self.log).unwrap_or_default()).to_string();
         let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
-        let error = |l: &&str| l.contains("/ERROR]") || l.contains("/FATAL]") || l.contains("Exception") || l.starts_with("Caused by");
-        let mut picked: Vec<&str> = lines.iter().copied().filter(|l| error(l)).collect();
+        let error = |l: &str| l.contains("/ERROR]") || l.contains("/FATAL]") || l.contains("Exception") || l.contains("Error:") || l.starts_with("Caused by");
+        let stack = |l: &str| l.trim_start().starts_with("at ");
+        // Each error line with the first lines of its stack under it.
+        let mut picked: Vec<&str> = Vec::new();
+        let mut under = usize::MAX;
+        for l in &lines {
+            if error(l) {
+                picked.push(l);
+                under = 0;
+            } else if stack(l) && under < STACK_LINES {
+                picked.push(l);
+                under += 1;
+            } else if !stack(l) {
+                under = usize::MAX;
+            }
+        }
         if picked.is_empty() {
             picked = lines;
+        }
+        let left_out = std::fs::read_to_string(dir.join(LEFT_OUT)).unwrap_or_default();
+        if !left_out.trim().is_empty() {
+            out += &format!("\nclient mods left out of the server: {}", left_out.trim().replace('\n', ", "));
         }
         let from = picked.len().saturating_sub(LAST_LINES);
         if !picked.is_empty() {
