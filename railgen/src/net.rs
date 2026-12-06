@@ -262,6 +262,53 @@ impl Net {
         }
     }
 
+    /// A balise group (ETCS level 1) in the track at `pos`, for trains running the way it is drawn or against it: it
+    /// gives them their movement authority from there, or with `end` ends ETCS. Not a node of the track.
+    pub fn balise(&mut self, track: usize, pos: [f64; 3], backward: bool, end: bool) {
+        let t = tags(&[
+            ("railway", "balise"),
+            ("railway:signal:direction", if backward { "backward" } else { "forward" }),
+            ("railway:signal:position", "right"),
+            ("cmr:etcs", if end { "level_0" } else { "signal" }),
+        ]);
+        let id = self.id();
+        let way = self.tracks[track].id;
+        self.features.push(Feature { id, pos, tags: t, way });
+    }
+
+    /// GSM-R masts beside the line tracks, one every `RADIO_SPACING` along them: each one's cell (`RADIO_RANGE`
+    /// across) reaches the next.
+    pub fn radio_masts(&mut self) {
+        let mut masts: Vec<[f64; 3]> = Vec::new();
+        let mut found = Vec::new();
+        for (k, track) in self.tracks.iter().enumerate() {
+            let line = track.tags.iter().any(|(key, v)| *key == "usage" && (v == "main" || v == "branch"))
+                && track.tags.iter().any(|(key, _)| *key == "ref");
+            if !line {
+                continue;
+            }
+            for p in &track.pts {
+                if masts.iter().all(|m| (m[0] - p[0]).hypot(m[2] - p[2]) >= RADIO_SPACING) {
+                    masts.push(*p);
+                    found.push((k, *p));
+                }
+            }
+        }
+        for (k, pos) in found {
+            let t = tags(&[
+                ("man_made", "mast"),
+                ("tower:type", "communication"),
+                ("communication:gsm-r", "yes"),
+                ("railway:signal:direction", "forward"),
+                ("railway:signal:position", "right"),
+                ("cmr:radio_range", &RADIO_RANGE.to_string()),
+            ]);
+            let id = self.id();
+            let way = self.tracks[k].id;
+            self.features.push(Feature { id, pos, tags: t, way });
+        }
+    }
+
     /// Where trains halt at a platform, with an Ne 5 board for those running the way the track is
     /// drawn, or against it.
     /// Where trains stop at a platform: `doors` is the way from the track to the platform, the side whose doors open.
@@ -409,6 +456,11 @@ pub fn along(pts: &[[f64; 3]], p: &[f64; 3]) -> f64 {
     }
     at
 }
+
+/// Blocks along the lines between GSM-R masts.
+const RADIO_SPACING: f64 = 1200.0;
+/// The radius of a GSM-R mast's cell, in blocks: one of the ranges a CMR mast can be set to.
+const RADIO_RANGE: u32 = 1024;
 
 /// The compass direction nearest to `d` (x east, z south), as Create names the sides doors open to.
 fn cardinal(d: V2) -> &'static str {

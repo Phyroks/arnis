@@ -194,7 +194,9 @@ fn snap(p: V2) -> V2 {
 
 /// The two tracks of a line along `pts`, from one station's port to the next one's, with
 /// block and distant signals.
-fn tracks(net: &mut Net, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class) {
+/// `etcs_ends`: whether ETCS ends at `from`, at `to`: where the line runs into a terminus, the trains go back to PZB.
+#[allow(clippy::too_many_arguments)]
+fn tracks(net: &mut Net, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class, etcs_ends: [bool; 2]) {
     let n = pts.len();
     let tan = tangents(pts);
     for forward in [true, false] {
@@ -249,9 +251,25 @@ fn tracks(net: &mut Net, pts: &[V2], prof: &Profile, from: &Port, to: &Port, lin
             }
             before = d;
         }
+        if class.etcs {
+            // ETCS level 1: a balise group a little before each main signal gives a train its authority from there.
+            // The first, just out of the station behind, gives it to a train leaving there; into a terminus, one before
+            // its entry signal ends ETCS.
+            let ends_ahead = etcs_ends[if forward { 1 } else { 0 }];
+            net.balise(track, at(BALISE_OUT), false, false);
+            for &d in &mains {
+                net.balise(track, at(d - BALISE_BEFORE), false, false);
+            }
+            net.balise(track, at(n as f64 - BALISE_BEFORE), false, ends_ahead);
+        }
         boards(net, track, n, line_ref, class, forward, &at);
     }
 }
+
+/// Blocks a balise group lies before the main signal it gives the authority at.
+const BALISE_BEFORE: f64 = 6.0;
+/// Blocks out of the station behind of the first balise group of a high-speed leg.
+const BALISE_OUT: f64 = 12.0;
 
 /// The beacons before a distant signal standing on its own (Ne 3), blocks before it.
 const NE3: [(&str, f64); 3] = [("ne3_1", 25.0), ("ne3_2", 44.0), ("ne3_3", 62.0)];
@@ -373,6 +391,8 @@ struct Class {
     /// Whether the line has noise barriers where it passes a station's town.
     barriers: bool,
     system: System,
+    /// Whether the line has ETCS level 1: a balise group before each of its main signals.
+    etcs: bool,
     /// Blocks between block signals, and from a distant signal to its main signal.
     block: f64,
     braking: f64,
@@ -381,7 +401,7 @@ struct Class {
 /// The line from station to station: it follows the ground and bends where that saves building.
 /// An older line: H/V signals, blocks of 2 km in life and distant signals of their own 1 km
 /// before each main signal, as measured.
-const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, turn_cost: 0.3, barriers: false, system: System::Hv, block: 512.0, braking: 256.0 };
+const LOCAL: Class = Class { radius: RADIUS, grade: GRADE, window: WINDOW, structure_cost: 4.0, water_cost: 2.0, turn_cost: 0.3, barriers: false, system: System::Hv, etcs: false, block: 512.0, braking: 256.0 };
 /// A second local line, on the far side of the high-speed line: Ks signals, so that the map has
 /// areas of both systems.
 const LOCAL_KS: Class = Class { system: System::Ks, ..LOCAL };
@@ -389,7 +409,7 @@ const LOCAL_KS: Class = Class { system: System::Ks, ..LOCAL };
 const BRANCH: Class = Class { radius: 160.0, ..LOCAL };
 /// The high-speed line between the two termini: wide curves, gentle gradients, and it would
 /// rather bridge and tunnel than turn. Ks signals, each announcing the next.
-const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, turn_cost: 4.0, barriers: true, system: System::Ks, block: 256.0, braking: 256.0 };
+const FAST: Class = Class { radius: 800.0, grade: 0.02, window: 128, structure_cost: 1.5, water_cost: 1.0, turn_cost: 4.0, barriers: true, system: System::Ks, etcs: true, block: 256.0, braking: 256.0 };
 /// How far from a station a high-speed line is walled against its noise.
 const EARSHOT: f64 = 700.0;
 /// How far one line keeps from another, in lattice cells.
@@ -723,7 +743,20 @@ fn occupy(taken: &mut std::collections::HashSet<(i32, i32)>, pts: &[V2]) {
 
 /// Builds a line along `pts` between two ports and notes it in the summary.
 #[allow(clippy::too_many_arguments)]
-fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &[V2], prof: &Profile, from: &Port, to: &Port, line_ref: &str, class: &Class, towns: &[V2]) {
+#[allow(clippy::too_many_arguments)]
+fn lay(
+    net: &mut Net,
+    w: &mut Works,
+    summary: &mut Summary,
+    name: String,
+    pts: &[V2],
+    prof: &Profile,
+    (from, to): (&Port, &Port),
+    line_ref: &str,
+    class: &Class,
+    towns: &[V2],
+    etcs_ends: [bool; 2],
+) {
     // Fast trains are loud: barriers wherever the line passes within earshot of a station.
     // On the line measured, half of all barriers stand on its viaducts.
     let barrier: Vec<bool> = (0..pts.len())
@@ -731,7 +764,7 @@ fn lay(net: &mut Net, w: &mut Works, summary: &mut Summary, name: String, pts: &
         .collect();
     let fast = class.braking == FAST.braking && class.system == FAST.system && class.radius == FAST.radius;
     works::line(w, pts, prof, &barrier, works::BED, fast);
-    tracks(net, pts, prof, from, to, line_ref, class);
+    tracks(net, pts, prof, from, to, line_ref, class, etcs_ends);
     note_line(summary, name, pts, prof);
 }
 
@@ -1213,7 +1246,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
         for (k, (pts, prof)) in legs.iter().enumerate() {
             let (from, to) = (stops[k].1.unwrap(), stops[k + 1].0.unwrap());
             let label = format!("high-speed line {} to {}", names[k], names[k + 1]);
-            lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &format!("{}", 5000 + k), &FAST, &towns);
+            lay(&mut net, &mut w, &mut summary, label, pts, prof, (from, to), &format!("{}", 5000 + k), &FAST, &towns, [k == 0, k + 1 == legs.len()]);
         }
     }
     for ((n, stations, legs), ports) in lines.iter().zip(&line_ports) {
@@ -1224,7 +1257,7 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             let name = |j: usize| if j == 0 { hbf(0) } else if j == stations.len() + 1 { hbf(1) } else { stations[j - 1].name.to_string() };
             let label = format!("line {} to {}", name(i), name(i + 1));
             let line_ref = format!("{}", 1000 * (n + 1) + i);
-            lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &line_ref, classes[*n], &towns);
+            lay(&mut net, &mut w, &mut summary, label, pts, prof, (from, to), &line_ref, classes[*n], &towns, [false; 2]);
         }
     }
     for (k, (b, ends)) in branches.iter().zip(&branch_ports).enumerate() {
@@ -1242,11 +1275,13 @@ pub fn plan(s: &Survey, o: &Options) -> Result<(Net, Works, Summary), String> {
             }
             BranchEnds::Double(from, to) => {
                 let label = format!("double-track branch {from_name} to {} Hbf", b.site.name);
-                lay(&mut net, &mut w, &mut summary, label, pts, prof, from, to, &line_ref, &LOCAL, &towns);
+                lay(&mut net, &mut w, &mut summary, label, pts, prof, (from, to), &line_ref, &LOCAL, &towns, [false; 2]);
             }
         }
     }
     buffers(&mut net);
+    // GSM-R masts along all lines, for the trains' radio.
+    net.radio_masts();
     Ok((net, w, summary))
 }
 
@@ -1549,6 +1584,36 @@ mod tests {
         assert_eq!(count("railway:signal:minor", "DE-ESO:sh"), 12);
         // The four exit signals of each half hang from a signal bridge.
         assert_eq!(count("railway:signal:position", "bridge"), 24);
+    }
+
+    #[test]
+    fn the_high_speed_line_has_balises_and_every_line_radio() {
+        let (net, _, _) = demo();
+        let way_of = |f: &crate::net::Feature| net.tracks.iter().find(|t| t.id == f.way).unwrap();
+        let line_ref = |f: &crate::net::Feature| way_of(f).tags.iter().find(|(k, _)| *k == "ref").map(|(_, v)| v.clone());
+        let balises: Vec<_> = net.features.iter().filter(|f| has(&f.tags, "cmr:etcs")).collect();
+        assert!(!balises.is_empty());
+        // Only on the high-speed line, and ETCS ends into each terminus: once each way.
+        assert!(balises.iter().all(|f| line_ref(f).is_some_and(|r| r.starts_with('5'))));
+        let ends = balises.iter().filter(|f| f.tags.iter().any(|(k, v)| *k == "cmr:etcs" && v == "level_0")).count();
+        assert_eq!(ends, 2);
+        // A balise group before every block signal of the line.
+        let blocks = net
+            .features
+            .iter()
+            .filter(|f| f.tags.iter().any(|(k, v)| k.ends_with(":function") && v == "block"))
+            .filter(|f| line_ref(f).is_some_and(|r| r.starts_with('5')))
+            .count();
+        assert!(balises.len() >= blocks, "{} balises for {blocks} block signals", balises.len());
+        // Masts on all lines, no two closer than their spacing.
+        let masts: Vec<_> = net.features.iter().filter(|f| has(&f.tags, "communication:gsm-r")).collect();
+        assert!(masts.len() > 2);
+        assert!(masts.iter().any(|f| line_ref(f).is_some_and(|r| !r.starts_with('5'))));
+        for (i, a) in masts.iter().enumerate() {
+            for b in &masts[i + 1..] {
+                assert!((a.pos[0] - b.pos[0]).hypot(a.pos[2] - b.pos[2]) >= 1199.0);
+            }
+        }
     }
 
     #[test]
