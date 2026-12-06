@@ -234,6 +234,8 @@ form button.primary { width: 100%; padding: 13px; font-size: 15px; }
 .steps li.running .took { color: var(--lamp); }
 
 .job-detail { margin: 8px 0 0; }
+.job-log { margin: 10px 0 0; }
+.job-log pre { margin: 4px 0 0; padding: 8px 10px; max-height: 320px; overflow: auto; background: var(--field); border: 2px solid var(--line); font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; user-select: text; }
 .job-error { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; user-select: text; }
 .job-error:empty, .job-detail:empty { display: none; }
 .job-fetch { display: grid; gap: 8px; margin: 12px 0 0; }

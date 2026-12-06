@@ -155,7 +155,7 @@ async fn local_start(app: State<'_, App>) -> Result<(), String> {
     let root = if local.root.is_empty() { default_root(&app)? } else { PathBuf::from(&local.root) };
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let log = std::fs::File::create(root.join("service.log")).map_err(|e| e.to_string())?;
-    let child = Command::new(&local.railworld)
+    let child = background(&local.railworld)
         .args(["serve", "--listen", &format!("127.0.0.1:{}", local.port), "--parallel", &local.parallel.max(1).to_string()])
         .arg("--root")
         .arg(&root)
@@ -438,7 +438,7 @@ fn open_url(url: String) -> Result<(), String> {
     let mut command = Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = Command::new("cmd");
+        let mut c = background("cmd");
         c.args(["/C", "start", ""]);
         c
     };
@@ -453,6 +453,19 @@ async fn pick(folder: bool) -> Option<String> {
     let dialog = rfd::FileDialog::new();
     let picked = if folder { dialog.pick_folder() } else { dialog.pick_file() };
     picked.map(|p| p.to_string_lossy().into())
+}
+
+/// A program the app runs in the background: on Windows without a console window popping up for it.
+fn background(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// What the app last put into the mods folder: each jar's name and hash, kept in the folder beside them.

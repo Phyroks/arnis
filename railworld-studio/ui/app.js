@@ -453,6 +453,43 @@ function summary(job) {
   return parts.join(" · ");
 }
 
+// Open log views by "target/job": each reads the job's server log every few seconds, kept across redrawing.
+const logPanels = new Map();
+const LOG_POLL_MS = 3000;
+
+/** Opens or closes the live view of a job's Minecraft server log under its card. */
+function toggleLog(key, id) {
+  if (logPanels.has(key)) {
+    const open = logPanels.get(key);
+    clearInterval(open.timer);
+    open.wrap.remove();
+    logPanels.delete(key);
+    return;
+  }
+  const wrap = document.createElement("div");
+  wrap.className = "job-log";
+  const head = document.createElement("p");
+  head.className = "hint";
+  head.textContent = "Server-Log wird geladen …";
+  const pre = document.createElement("pre");
+  wrap.append(head, pre);
+  const jobTarget = target;
+  const load = async () => {
+    try {
+      const log = await invoke("api", { target: jobTarget, method: "GET", path: `/jobs/${id}/log`, body: null });
+      // Following the end unless the user scrolled up to read.
+      const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+      head.textContent = `Server-Log (${log.server}), die letzten ${log.lines.length} Zeilen, alle ${LOG_POLL_MS / 1000} s neu`;
+      pre.textContent = log.lines.join("\n");
+      if (atEnd) pre.scrollTop = pre.scrollHeight;
+    } catch (e) {
+      head.textContent = /no server log yet|no such file/.test(String(e)) ? "Noch kein Server-Log: der Server ist noch nicht gestartet." : `Log nicht lesbar: ${e}`;
+    }
+  };
+  logPanels.set(key, { wrap, timer: setInterval(load, LOG_POLL_MS) });
+  load();
+}
+
 function renderJob(job) {
   const node = $("#job-template").content.firstElementChild.cloneNode(true);
   node.dataset.id = job.id;
@@ -610,6 +647,20 @@ function renderJob(job) {
   }
   // The links asked for, kept across the card's redrawing.
   if (linkPanels.has(`${target}/${job.id}`)) node.querySelector(".job-actions").before(linkPanels.get(`${target}/${job.id}`));
+  // The server log, live while the job runs.
+  if (job.state !== "waiting") {
+    const logKey = `${target}/${job.id}`;
+    const b = document.createElement("button");
+    b.className = "ghost";
+    b.textContent = logPanels.has(logKey) ? "Log schließen" : "Log";
+    b.addEventListener("click", () => {
+      toggleLog(logKey, job.id);
+      b.textContent = logPanels.has(logKey) ? "Log schließen" : "Log";
+      if (logPanels.has(logKey)) node.querySelector(".job-actions").before(logPanels.get(logKey).wrap);
+    });
+    actions.append(b);
+    if (logPanels.has(logKey)) node.querySelector(".job-actions").before(logPanels.get(logKey).wrap);
+  }
   // The map above the question about it.
   if (maps.has(key)) node.insertBefore(maps.get(key).wrap, node.querySelector(".review-bar"));
   if (job.state === "done") {

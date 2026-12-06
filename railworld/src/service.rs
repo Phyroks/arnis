@@ -16,6 +16,7 @@
 //! GET  /jobs/{id}/modpack-mods.mrpack  the same without the world, to join a server that has it
 //! GET  /jobs/{id}/server.zip     a ready NeoForge server with mods and world (made on the first call)
 //! GET  /jobs/{id}/plan.txt       railgen's account of the network
+//! GET  /jobs/{id}/log            the last lines of its Minecraft server's log, to follow a build
 //! GET  /jobs/{id}/preview.json   railgen's picture of it: terrain, stations, tracks by kind, bridges and tunnels
 //! POST /jobs/{id}/{file}/link    a link to one of the four downloads that works without the token for a while
 //!                                ({"hours": n}, 24 when not given, at most 168): {"path", "expires"}
@@ -161,6 +162,9 @@ fn ids(root: &Path) -> Vec<String> {
     ids.sort();
     ids
 }
+
+/// Lines of a job's server log that GET /jobs/{id}/log gives.
+const LOG_LINES: usize = 400;
 
 enum Reply {
     Json(u16, serde_json::Value),
@@ -427,6 +431,24 @@ fn handle(request: &Request, bytes: &[u8], env: &Env, queue: &Queue, token: Opti
                     Reply::File(out, if *file == "server.zip" { "application/zip" } else { "application/x-modrinth-modpack+zip" })
                 }
                 "plan.txt" => Reply::File(dir.join("plan.txt"), "text/plain; charset=utf-8"),
+                // What the job's Minecraft server last wrote, to follow a build: the newest of its logs (the strips'
+                // servers have their own), its last lines.
+                "log" => {
+                    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path().join("server.log"))
+                        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+                        .collect();
+                    logs.sort();
+                    let Some((_, newest)) = logs.pop() else { return error(404, "no server log yet") };
+                    let text = String::from_utf8_lossy(&std::fs::read(&newest).unwrap_or_default()).to_string();
+                    let lines: Vec<&str> = text.lines().collect();
+                    let from = lines.len().saturating_sub(LOG_LINES);
+                    let name = newest.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    Reply::Json(200, json!({"server": name, "lines": &lines[from..]}))
+                }
                 // railgen's picture of the plan, there from the plan step on.
                 "preview.json" => {
                     // In the world, or kept beside the job once its world was given up.

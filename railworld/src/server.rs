@@ -11,13 +11,28 @@ pub const NEOFORGE: &str = "21.1.219";
 /// What each server tick gives the mods' build steps, in ms (they keep to 40 on a played server).
 const TICK_BUDGET_MS: u32 = 200;
 const RCON_PASSWORD: &str = "railworld";
-/// Lines in the log that mean the server will not get any further.
 /// Log lines a failed job reports of its server.
 const LAST_LINES: usize = 16;
 /// Stack lines reported under each error line: enough to see which mod it came from.
 const STACK_LINES: usize = 5;
 /// In a job's server folder: the client mods of the mods folder that the server was not given.
 const LEFT_OUT: &str = "client-mods-left-out.txt";
+
+/// A program to run in the background: on Windows without a console window of its own, which would pop up for every
+/// Java and railgen the service starts.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Lines in the log that mean the server will not get any further.
 const FATAL: [&str; 4] = ["OutOfMemoryError", "Failed to initialize server", "Caught exception in thread \"Server thread\"", "Crash report saved"];
 
 /// The NeoForge server installed in `cache`, installed there first if it is not yet.
@@ -34,7 +49,7 @@ pub fn install(cache: &Path, java: &str, log: &mut dyn FnMut(&str)) -> Result<Pa
     ureq::get(&url).call().map_err(|e| format!("{url}: {e}"))?.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
     std::fs::write(&installer, body).map_err(|e| e.to_string())?;
     log("installing the server");
-    let status = Command::new(java)
+    let status = command(java)
         .args(["-jar", "installer.jar", "--install-server", "."])
         .current_dir(&dir)
         .stdout(Stdio::null())
@@ -190,7 +205,7 @@ impl Server {
             .ok_or(format!("{script} names no arguments file"))?
             .trim_end_matches('%')
             .to_string();
-        let child = Command::new(java)
+        let child = command(java)
             .args(["@user_jvm_args.txt", &unix_args, "nogui"])
             .current_dir(dir)
             .stdin(Stdio::piped())

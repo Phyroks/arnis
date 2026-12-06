@@ -446,7 +446,7 @@ impl Job {
         self.end(done);
 
         self.begin("plan");
-        let mut railgen = std::process::Command::new(&env.railgen);
+        let mut railgen = server::command(&env.railgen);
         railgen.arg(world).args(["--stations", &p.stations.to_string(), "--spacing", &p.spacing.to_string()]);
         railgen.args(["--platform", &p.platform.to_string(), "--fast-platform", &p.fast_platform.to_string()]);
         if p.fast_stations > 0 {
