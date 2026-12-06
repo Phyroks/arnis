@@ -264,7 +264,8 @@ impl Net {
 
     /// Where trains halt at a platform, with an Ne 5 board for those running the way the track is
     /// drawn, or against it.
-    pub fn stop(&mut self, track: usize, pos: [f64; 3], backward: bool, station: &str, platform: &str) {
+    /// Where trains stop at a platform: `doors` is the way from the track to the platform, the side whose doors open.
+    pub fn stop(&mut self, track: usize, pos: [f64; 3], backward: bool, station: &str, platform: &str, doors: V2) {
         let stop = tags(&[
             ("public_transport", "stop_position"),
             ("railway", "stop"),
@@ -272,6 +273,8 @@ impl Net {
             ("name", station),
             // The importer names the Create station after it: "Neustadt Hbf Gleis 5".
             ("local_ref", &format!("Gleis {platform}")),
+            // The importer sets the Create station to open the doors on that side alone.
+            ("cor:doors", cardinal(doors)),
         ]);
         self.feature(track, pos, stop);
         let board = tags(&[
@@ -405,4 +408,15 @@ pub fn along(pts: &[[f64; 3]], p: &[f64; 3]) -> f64 {
         walked += len;
     }
     at
+}
+
+/// The compass direction nearest to `d` (x east, z south), as Create names the sides doors open to.
+fn cardinal(d: V2) -> &'static str {
+    if d.x.abs() > d.z.abs() {
+        if d.x > 0.0 { "east" } else { "west" }
+    } else if d.z > 0.0 {
+        "south"
+    } else {
+        "north"
+    }
 }
