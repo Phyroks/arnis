@@ -426,7 +426,11 @@ const ERRORS = [
 // The first line is the message; what follows (the server's crash report and last log lines) stays as it is.
 function german(full) {
   const [message, ...rest] = full.split("\n");
-  const tail = rest.length ? "\n" + rest.join("\n") : "";
+  let tail = rest.length ? "\n" + rest.join("\n") : "";
+  // The one cause the user can mend at once, said before the log.
+  if (/OutOfMemoryError/.test(full)) {
+    tail = "\nDem Server ging der Arbeitsspeicher aus. Gib dem Job unter „Speicher des Servers (GB)“ mehr, etwa 8 bis 12 GB, oder lass weniger Jobs gleichzeitig laufen." + tail;
+  }
   for (const [pattern, text] of ERRORS) {
     const m = message.match(pattern);
     if (m) return text.replace(/\$(\d)/g, (_, i) => m[i]) + tail;

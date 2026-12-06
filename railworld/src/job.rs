@@ -132,8 +132,21 @@ fn total_memory_gb() -> u32 {
             return (bytes >> 30) as u32;
         }
     }
-    16
+    #[cfg(windows)]
+    if let Ok(out) = server::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
+        .output()
+    {
+        if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+            return (bytes >> 30) as u32;
+        }
+    }
+    // Unknown: as little as a usual machine has, so a server is not given more than there is.
+    8
 }
+
+/// The least memory a strip's server gets: below it the build runs out of memory.
+const STRIP_GB: u32 = 6;
 
 /// The memory a job's server gets: what was asked, or with none 60 % of the machine's shared by the jobs at a time,
 /// from 4 to 96 GB. More of it spares the build its pauses for the server to save chunks and free memory.
@@ -334,7 +347,7 @@ impl Job {
     fn strips(&mut self, env: &Env, strips: &[strips::Strip], world: &Path) -> Result<(), String> {
         let p = self.status.params.clone();
         let installed = server::install(&env.root.join("cache"), &env.java, &mut |_| {})?;
-        let memory = (memory_for(p.memory_gb, env.parallel) / strips.len() as u32).max(3);
+        let memory = (memory_for(p.memory_gb, env.parallel) / strips.len() as u32).max(STRIP_GB);
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Option<u32>, String>)>();
         let mut threads = Vec::new();
         for (k, strip) in strips.iter().enumerate() {
@@ -472,7 +485,9 @@ impl Job {
         if self.status.steps[self.step].name != "works" {
             self.begin("works");
         }
-        match strips::split(world, strips::count(env.parallel))? {
+        // No more servers at once than each can have STRIP_GB: fewer and larger rather than out of memory.
+        let room = (memory_for(self.status.params.memory_gb, env.parallel) / STRIP_GB).max(1) as usize;
+        match strips::split(world, strips::count(env.parallel).min(room))? {
             Some(strips) => {
                 srv.stop(&mut |_| {})?;
                 self.strips(env, &strips, world)?;
