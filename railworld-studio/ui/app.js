@@ -97,6 +97,27 @@ function updateRanges() {
   $("#estimate").textContent = text;
 }
 
+/**
+ * Puts a job's settings, its seed among them, into the order form: the same world again, with what the planner and
+ * the mods have learnt since. Left to check and start by hand.
+ */
+function orderAgain(params) {
+  const form = $("#order");
+  for (const field of form.querySelectorAll("input[name], select[name]")) {
+    if (!(field.name in params)) continue;
+    const value = params[field.name];
+    if (field.type === "checkbox") field.checked = Boolean(value);
+    // 0 GB is the automatic share of the machine: the field stays empty for it.
+    else field.value = field.name === "memory_gb" && !value ? "" : String(value);
+  }
+  updateRanges();
+  const from = $("#order-from");
+  from.textContent = `Einstellungen und Seed von „${params.name}“ übernommen. Prüfen, dann „Welt generieren“.`;
+  from.hidden = false;
+  form.scrollIntoView({ behavior: "smooth", block: "start" });
+  form.querySelector("input[name=name]").focus({ preventScroll: true });
+}
+
 async function order(event) {
   event.preventDefault();
   const error = $("#order-error");
@@ -115,6 +136,7 @@ async function order(event) {
     await invoke("api", { target, method: "POST", path: "/jobs", body: formParams() });
     $("#order input[name=name]").value = "";
     $("#order input[name=seed]").value = "";
+    $("#order-from").hidden = true;
     await refresh();
   } catch (e) {
     error.textContent = String(e);
@@ -559,6 +581,10 @@ function renderJob(job) {
     });
     bar.append(question, build, reroll);
     node.append(bar);
+  }
+  // The same world once more, with what has come since: its settings and seed into the order form.
+  if (job.state === "done" || job.state === "failed") {
+    action("Neu bauen", async () => orderAgain(job.params));
   }
   if (planned) {
     action(maps.has(key) ? "Karte schließen" : "Karte", async () => {
